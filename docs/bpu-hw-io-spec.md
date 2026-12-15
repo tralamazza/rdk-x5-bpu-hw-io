@@ -1,0 +1,281 @@
+# RDK X5 BPU hardware-I/O specification
+
+Recovered from the public GPL framework sources and from a read-only
+disassembly of the proprietary `bpu_hw_io_x5.o_shipped`
+(SHA-256 `b990bdd8…ace25`). Register names are descriptive; the silicon
+documentation is not public. The open module (`src/bpu_hw_io_x5.c`)
+implements this specification; deviations are listed at the end.
+
+## 1. Framework structures (offsets verified against the vendor build)
+
+`bpu_core_hw_inst_t`:
+
+| off | field |
+|---|---|
+| 0x00 | `hw_io_ver` (u32) |
+| 0x04 | `index` (s32) |
+| 0x08 | `host` (`struct bpu_core *`) |
+| 0x10 | `base` (register window) |
+| 0x18 | `task_base[0]` … `task_base[7]` at 0x18+8i |
+| 0x58 | `task_phy_base[0]` … at 0x58+8i |
+| 0x98 | `task_map_base[0]` … at 0x98+8i |
+| 0xd8 | `task_range_size` |
+| 0xdc | `task_buf_limit` |
+| 0xe0 | `hw_prio_en` |
+| 0xe4 | `burst_len` |
+| 0xe8 | `reserved[0]` … `reserved[7]` at 0xe8+8i |
+
+`reserved[3]` is a `struct semaphore *` created by
+`bpu_core_hw_io_resource_alloc` (bayes only) and posted by the hw-io DMA-clear
+path. `reserved[4]` bit 0 = PAC mode, bit 1 = shared-semaphore path; both are
+zero on RDK X5.
+
+`struct bpu_fc` (kernel side):
+
+| off | field |
+|---|---|
+| 0x00 | `struct user_bpu_fc info` (56 bytes) |
+| 0x38 | `hw_id` |
+| 0x40 | `fc_data` (raw task bytes) |
+| 0x48 | `g_id` |
+| 0x50 | `user_id` |
+| 0x58 | `user` |
+| 0x60 | `index` |
+| 0x64 | `bind` |
+
+`struct user_bpu_fc`: id 0, slice_num 4, length 8, core_mask 16,
+run_c_mask 24, g_id 32, priority 36, status 40, process_time 48; size 56.
+
+`bpu_hw_io_t` (`.data` of the vendor object, 104 bytes):
+
+| off | value |
+|---|---|
+| 0x00 | version, written at init as `0xffff0001` |
+| 0x04 | prio_num = 2 (u16) |
+| 0x06 | prio_offset = 15 (u16) |
+| 0x08 | task_version = 0 |
+| 0x0c | task_size = 64 |
+| 0x10 | task_capacity = 1024 |
+| 0x14 | task_id_max = 0x7fff |
+| 0x18 | arch = 2 (`ARCH_BAYES`) |
+| 0x20 | ops: enable, disable, reset, set_clk=NULL, set_volt=NULL, write_fc, read_fc, cmd, debug=NULL |
+
+The feature union is empty for all supported architectures and consumes zero
+bytes, hence `ops` at 0x20.
+
+## 2. Register window (64 KiB at 0x3a000000)
+
+| off | access | meaning |
+|---|---|---|
+| 0x28 | W | task control, written 0 during init |
+| 0x2c | W | kick/abort: write 1 to terminate a run |
+| 0x30 | W | run control: 0 normal, 1 latch done id, 5 stop |
+| 0x38 | RC/W1C | done status: bit0 done, bit1 DMA clear, bit2 error |
+| 0x40 | R | completed hardware task id |
+| 0x48 | R | per-priority pending counters (latched while 0x30=1) |
+| 0x50 | W | written 1 during init |
+| 0x54, 0x58 | W | written 0 during init |
+| 0x80 | W | ring 0 base (low 32 bits of IOVA) |
+| 0x84 | R | ring 0 consumer index: bit10 wrap, bits9:0 index |
+| 0x88 | R/W | ring 0 producer index; writing it queues tasks |
+| 0x8c | R/W | ring 0 capacity-1 (read-modify-write, OR in `0x3ff`) |
+| 0x90 | W | ring 1 base |
+| 0x94 | R | ring 1 consumer index |
+| 0x98 | R/W | ring 1 producer index |
+| 0x9c | R/W | ring 1 capacity-1 |
+| 0xa0 | R | error address for the failed task |
+| 0xa8 | R | activity: non-zero while executing |
+| 0xb4 | R | heartbeat, advances with progress |
+
+Writes to 0x8c/0x9c are read-modify-write: `val | 0x3ff`. With capacity 1024
+the low 10 bits become 1023, i.e. `capacity - 1`.
+
+### Ring ownership inversion
+
+The two rings do not use the task array index one would expect:
+
+| hardware ring | producer/consumer | base reg | task_base / map_base |
+|---|---|---|---|
+| 0 | 0x88 / 0x84, ctrl 0x8c | 0x80 | index 1 |
+| 1 | 0x98 / 0x94, ctrl 0x9c | 0x90 | index 0 |
+
+Ring selection follows the vendor object and depends on `hw_prio_en`:
+with `hw_prio_en=0` **all** priorities use ring 0 (task array index 1);
+with `hw_prio_en=1` priority 0 uses ring 1 (array index 0) and priority 1
+uses ring 0 (array index 1). This inversion is reproduced in `x5_write_fc`.
+
+### Free-space arithmetic
+
+With `prod` = producer register, `cons` = consumer register,
+`start = prod & 0x3ff`, `cap = (ctrl & 0x3ff) + 1`:
+
+```
+free = (cons & 0x3ff) - start
+if ((cons ^ prod) & 0x400) == 0:
+        free += cap
+```
+
+This is the standard ring distance: when the wrap bits agree the consumer is
+numerically at or behind the producer modulo `cap`.
+
+## 3. Operations
+
+### init (`bpu_core_hw_init`)
+
+1. `burst_len = 4` if zero.
+2. `safe_reg_write(0x28, 0)`, `(0x30, 0)`, `(0x50, 1)`, `(0x54, 0)`,
+   `(0x58, 0)`.
+3. `writel(0, 0x30)`; `0x8c |= 0x3ff`; `0x9c |= 0x3ff`.
+4. Map `task_phy_base[1]` → `task_map_base[1]` and
+   `task_phy_base[0]` → `task_map_base[0]` through
+   `ion_iommu_map_ion_phys(dev, phy, task_range_size + PAGE_SIZE, &map, 0)`
+   when the map base is still zero.
+5. `writel(low32(task_map_base[1]), 0x80)`;
+   `writel(low32(task_map_base[0]), 0x90)`.
+6. PAC branch (reserved[4] bit 0) substitutes `bpu_pac_fifo_phyaddr()` and
+   maps the PAC heap; not present on X5.
+
+### enable
+
+`bpu_core_power_on(core)`; if `task_base[0]` is NULL call
+`bpu_core_hw_io_resource_alloc(core)`; `bpu_core_clk_off`;
+`bpu_core_clk_on`; init. Power/clock errors are logged but init still runs;
+the return value of init is the operation result.
+
+### disable
+
+1. If `task_base[0]` is NULL: log "bpu core not enable" and return 0.
+2. Unmap `task_map_base[0]` and `[1]` (size `task_range_size + PAGE_SIZE`).
+3. `writel(5, 0x30)`; `safe_reg_write(0x2c, 1)`.
+4. Wait up to 100 ms for the DMA-clear semaphore: loop
+   `down_trylock(reserved[3])`; if `0x38` bit1 is set, W1C it and stop;
+   otherwise check the deadline. (The vendor uses `0x5f5e100` ns = 100 ms,
+   not 10 ms.)
+5. `bpu_core_clk_off`, `bpu_core_hw_io_resource_free`,
+   `bpu_core_power_off_quirk`.
+
+### reset
+
+The vendor object stops as in disable, then calls `ion_iommu_save_mapping`,
+clock off, power off quirk, power on, clock on,
+`ion_iommu_restore_mapping`, then init.
+
+That sequence is **unsafe on this kernel**: `bpu_core_reset()` invokes
+`ops.reset` while holding `core->hw_io_spin_lock` with IRQs disabled, and
+`bpu_core_power_on/off_quirk` call `pm_runtime_get_sync` /
+`pm_runtime_put_sync_suspend`, which sleep.  Running the vendor sequence
+(measured on hardware) hard-wedges the SoC: console dead, SysRq/BREAK and
+DTR/RTS cannot recover it, physical power cycle required.
+
+The open module therefore implements reset as an atomic task-path reset:
+stop sequence, kick, semaphore wait, then ring reprogramming only.  No
+clock, PM or IOMMU calls.  A real power cycle is reached through close/open
+(`disable`/`enable`), which run in process context.
+
+### write_fc(inst, fc, offpos)
+
+1. `n = slice_num - offpos`; reject `slice_num <= offpos`.
+2. Select the ring from `fc->info.priority` and `hw_prio_en`, exactly as the
+   inversion table above says: with `hw_prio_en=0` every priority goes to ring 0
+   (task array index 1); with `hw_prio_en=1` priority 0 goes to ring 1 (array 0)
+   and priority 1 to ring 0 (array 1).
+3. If `fc->hw_id != 0`, store it in the last slice's word 2
+   (`fc_data + (slice_num-1)*64 + 8`). The vendor does this before copying.
+4. Compute free space (above) and `nwrite = min(n, free)`; copy that many
+   64-byte slices with wrap; advance the producer register preserving the
+   wrap bit and upper bits.
+5. Return the number of slices written. The framework expects
+   `nwrite == slice_num - offpos` for the task to be recorded, otherwise it
+   propagates the partial count.
+
+`task_buf_limit` (software priority throttle) is non-zero only after
+`BPU_SET_LIMIT`; the vendor clamps the ring distance to it. The open module
+implements the simple form (see deviations).
+
+### read_fc(inst, &hw_id, &err)
+
+```
+status = readl(0x38); writel(status, 0x38)     # W1C
+writel(1, 0x30)
+id = readl(0x40)
+writel(0, 0x30)
+if (status & 0x2 && reserved[3]) up(reserved[3])
+if (status & 0x4) log error
+if (id == 0) return 0
+*hw_id = id; *err = readl(0xa0); return 1
+```
+
+Called from hard IRQ context; must not sleep. Returning `<= 0` means "no
+completion"; the framework then only kicks its priority scheduler.
+
+### cmd(inst, kind)
+
+Reads 0x84, 0x94, 0xb4, and 0xa8, and keeps per-core progress snapshots with
+a 1 s staleness window:
+
+| kind | result |
+|---|---|
+| BUSY_STATE (0) | busy indicator |
+| WORK_STATE (1) | working indicator |
+| UPDATE_STATE (2) | progress/busy indicator, `changed` or `active`: deliberately 1 while work is in flight so the framework's enable wait sees it; refreshes the snapshot |
+| TYPE_STATE (3) | 4 verbatim (`CORE_TYPE_ANY`) |
+| TERMINATE_RUN (4) | write 1 to 0x2c, 0 |
+
+The vendor returns `consumer + 1` while progress is observed, and falls back
+to `estimated_pending_task × 6` versus time-since-last-done to decide whether
+an apparently idle-but-busy core is hung. The open module returns a boolean
+busy/working result (nonzero is what the framework tests).
+
+## 4. Deviations of the open implementation
+
+1. PAC mode and the shared-semaphore path are not implemented; the module
+   logs once if `reserved[4]` bit 0 is set. Both are zero on RDK X5.
+2. `reset` does not reproduce the vendor's power/clock/IOMMU cycle: that
+   sequence sleeps under `hw_io_spin_lock` and wedges the SoC (see above).
+   The open reset reprograms the rings atomically. A reset on an open fd
+   leaves later submissions timing out; close and reopen the core before
+   submitting. Reset+reopen passes for a single session; do not reset a
+   shared core while other processes are active. Cold boot is the reliable
+   recovery.
+3. `task_buf_limit` clamps free space to
+   `limit - pending`; the vendor has additional bind/slice special cases
+   (including a `0x7fff` sentinel written into the last used entry) that are
+   not reproduced.
+4. The vendor's per-core/per-priority hardware-id bookkeeping (used to
+   detect lost completions when the FIFO overflows) is omitted; the module
+   reports exactly what the hardware latches.
+5. The vendor calls the framework's `extra_ops->init/reset` callbacks; the
+   open module does not, because no in-tree user registers them on X5.
+6. `WORK_STATE` reports an idle core as healthy (1); returning 0 made the
+   framework health timer treat an idle core as hung and reset it ~1.5 s after
+   the first idle moment. `BUSY_STATE` keeps the activity/progress boolean;
+   the vendor returns `consumer + 1`, also nonzero when idle.
+7. Priority 1: the ring selection matches the vendor; the pending-hw_id FIFO
+   attributes error completions and syncs normal completions, and the
+   cross-priority `task_id_record[2][2]`/`task_id_nb_record[2][2]` read path
+   handles `hw_prio_en=1` with the book state cleared on every enable/reset.
+   The final no-debug live and pre-init hw_prio_en=1 5-round mixed soaks pass
+   256/256; the earlier no-debug k=3 timeouts were userspace bpu_wait
+   discarding out-of-order completions (now stashed in the control plane), not
+   the hw-io. The early lost-id push must not use the vendor's `active==0`
+   branch (it races a queued task completing microseconds later); the idle
+   `WORK_STATE` health check must return 1 (item 6). The low-overhead
+   `x5_trace` event ring (debugfs `events`) records WRITE/READ/HW1/LOST/ERROR
+   without printk; the rings are allocated while the `x5_trace` parameter is on
+   and freed when it goes off, so the module does not carry them at load.
+   Remaining framework boundaries: multi-process mixed traffic
+   and all-priority-1 batches fail on the vendor module too; same-fd reset is
+   separate.
+
+Soak evidence: the measured numbers are inline in this document.
+
+## 5. Safety notes
+
+- Every register write that must stick uses the double-read safe write.
+  Reading the window while the BPU power domain is off returns stale/zero
+  data; the safe write is what caught that in the vendor object.
+- The abort path has a 100 ms bound. Never extend it without measuring: the
+  framework holds `hw_io_spin_lock` across `ops.disable`.
+- `read_fc` runs in hard IRQ context. No sleeps, no allocations.
+- `debugfs: /sys/kernel/debug/bpu_hw_io/regs` dumps the last-seen register
+  window per core after the module has touched it.

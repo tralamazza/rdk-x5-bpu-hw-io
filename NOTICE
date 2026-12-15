@@ -1,0 +1,21 @@
+NOTICE
+
+This repository is licensed under the GNU General Public License, version 2
+(see LICENSE). Every shipped source file carries the matching
+SPDX-License-Identifier.
+
+src/bpu_framework_abi.h reproduces the data layouts of
+drivers/soc/hobot/bpu/bpu.h and include/uapi/hobot/bpu.h from
+D-Robotics/x5-kernel (GPL-2.0), so that the out-of-tree module can be built
+against the stock header-only package and present the vendor framework the
+same ABI. The reproduction is from those public GPL sources; it is not
+derived from proprietary code.
+
+The proprietary vendor object bpu_hw_io_x5.o_shipped (SHA-256
+b990bdd864bfef306116bc9af32d261340b4a84a733527610ea9e1f2fb3ace25) was used
+only as an executable specification: it was disassembled to recover function
+boundaries, register offsets, ring arithmetic and the static initializer.
+No source code or object code from it is copied, linked or redistributed
+here; docs/provenance.md records exactly what was consulted.
+
+This project is not affiliated with or endorsed by D-Robotics.

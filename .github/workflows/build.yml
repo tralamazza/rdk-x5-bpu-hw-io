@@ -1,0 +1,56 @@
+name: build
+"on":
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm # native arm64: no qemu emulation of the compiler
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the dev image
+        run: docker build --platform=linux/arm64 -t rdk-x5-hw-io-dev:v1 -f Dockerfile.dev .
+
+      - name: Cache the pinned stock deb
+        uses: actions/cache@v4
+        with:
+          path: .cache/stock
+          key: stock-hobot-kernel-headers-3.0.3-20251219115258
+
+      - name: Fetch and MD5-verify the stock kernel headers
+        run: PODMAN=docker ./scripts/container.sh ./scripts/fetch-stock.sh
+
+      - name: Gate (module build, sparse, scans, ring-owner compile)
+        run: PODMAN=docker ./scripts/container.sh ./scripts/check.sh
+
+      - name: Upload the module
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpu_hw_io_x5-6.1.83.ko
+          path: build/module/bpu_hw_io_x5.ko
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: bpu_hw_io_x5-6.1.83.ko
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mv bpu_hw_io_x5.ko bpu_hw_io_x5-6.1.83.ko
+          sha256sum bpu_hw_io_x5-6.1.83.ko
+          gh release create "$GITHUB_REF_NAME" \
+            --title "bpu_hw_io_x5 $GITHUB_REF_NAME" \
+            --notes "Out-of-tree RDK X5 BPU hardware-I/O module for stock boards on kernel 6.1.83 (vermagic 6.1.83). Built by CI (ubuntu-24.04-arm) against hobot-kernel-headers 3.0.3-20251219115258. Install and revert: scripts/install-module.sh, see README." \
+            bpu_hw_io_x5-6.1.83.ko

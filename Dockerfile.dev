@@ -1,0 +1,18 @@
+# Build environment for the open RDK X5 BPU hardware-I/O module: an out-of-tree
+# kernel-module build against the stock 6.1.83 header tree, plus sparse.
+# Native arm64 on Apple silicon; no cross toolchain required.
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        bc bison flex libssl-dev libelf-dev \
+        zstd gzip xz-utils \
+        python3 curl ca-certificates \
+        kmod dpkg-dev file \
+        sparse \
+        git rsync \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work
