@@ -98,8 +98,11 @@ cp -a "$CACHE/root-hobot-kernel-headers/usr/src/linux-headers-6.1.83" \
 # reference build environment has - or the module build dies on
 # "scripts/basic/fixdep: not found". This walk over the whole tree is slow
 # (tens of minutes on four cores); it is why the .cache/ tree is kept.
+# -j here is safe on its own (peak a few hundred MB per cc1) but do NOT run
+# other kernel compiles concurrently on a <=4 GiB VM - that is how cc1 gets
+# OOM-killed.
 echo "== preparing kbuild tools (modules_prepare)"
-make -C "$CACHE/linux-headers-6.1.83" ARCH=arm64 modules_prepare >/dev/null
+make -C "$CACHE/linux-headers-6.1.83" ARCH=arm64 -j"$(nproc)" modules_prepare >/dev/null
 
 echo "== extracted"
 du -sh "$CACHE/linux-headers-6.1.83"
