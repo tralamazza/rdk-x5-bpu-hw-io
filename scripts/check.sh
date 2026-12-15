@@ -22,6 +22,8 @@ python3 tests/atomic_context.py
 mkdir -p build
 gcc -O2 -Wall -Isrc tests/ring_owner.c -o build/ring-owner
 echo "RING-OWNER: PASS (compiles against src/bpu_lean_abi.h)"
+gcc -O2 -Wall -Isrc tests/reset_check.c -o build/reset-check
+echo "RESET-CHECK: PASS (compiles)"
 
 echo "== module identity"
 modinfo build/module/bpu_hw_io_x5.ko |

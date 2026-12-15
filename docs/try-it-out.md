@@ -65,6 +65,14 @@ ls /opt/hobot/model/x5/basic/
 That command measured 11.639 / 11.662 ms on this module against 11.637 ms on
 the vendor module at pinned clocks: if it runs, the driver is a drop-in.
 
+Reset check (opens the core, issues `BPU_RESET`, then runs an inference while
+the fd stays open; reset still drops any in-flight work of other processes):
+
+```sh
+gcc -O2 -Isrc tests/reset_check.c -o reset_check
+./reset_check
+```
+
 ## 4. Back out
 
 ```sh

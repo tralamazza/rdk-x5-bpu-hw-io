@@ -58,7 +58,8 @@ ls -l /dev/bpu_ring                        # the lean ring node
 live device: build it on the board (`gcc -O2 -Isrc tests/ring_owner.c -o
 ring_owner`) and run it while a BPU session is held open. Exit 2 just means
 no BPU session is live yet. The installer compiles and runs it as the
-`ring_owner` gate either way.
+`ring_owner` gate either way. `tests/reset_check.c` issues `BPU_RESET` on an
+open core and runs an inference on that same fd to check the reset path.
 
 ## When something is wrong
 
@@ -68,7 +69,7 @@ no BPU session is live yet. The installer compiles and runs it as the
 | vermagic gate FAIL | the `.ko` is for another kernel: rebuild |
 | `loaded ... is not this build` | vendor module or stale install: run the installer again |
 | `ring_owner ... SKIP exit 2` | normal when nothing holds a session yet |
-| submissions hang after a reset | by design: a reset on an open fd strands later submissions; close and reopen the core (spec §4 deviation 2) |
+| reset while another process is active | in-flight tasks are dropped by the reset, but the core recovers and later submissions work; no reboot needed |
 | module absent after reboot | `systemctl is-enabled hobot-modules-load.service` must be `enabled`; `--verify` re-checks everything |
 
 Trace without printk: `echo 1 > /sys/module/bpu_hw_io_x5/parameters/x5_trace`
@@ -79,7 +80,7 @@ is at `/sys/kernel/debug/bpu_hw_io/regs`.
 
 ```
 src/      module source: hw-io layer, ABI mirrors, register map
-tests/    ring_owner.c (device gate), atomic_context.py (static scan)
+tests/    ring_owner.c, reset_check.c (device checks), atomic_context.py (static scan)
 scripts/  fetch-stock, build-module, check-sparse, check, install-module
 docs/     bpu-hw-io-spec.md, provenance.md, try-it-out.md
 ```

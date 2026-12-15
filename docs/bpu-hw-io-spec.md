@@ -167,10 +167,19 @@ That sequence is **unsafe on this kernel**: `bpu_core_reset()` invokes
 (measured on hardware) hard-wedges the SoC: console dead, SysRq/BREAK and
 DTR/RTS cannot recover it, physical power cycle required.
 
-The open module therefore implements reset as an atomic task-path reset:
-stop sequence, kick, semaphore wait, then ring reprogramming only.  No
-clock, PM or IOMMU calls.  A real power cycle is reached through close/open
-(`disable`/`enable`), which run in process context.
+The open module therefore leaves `.ops.reset = NULL`.  `bpu_core_reset()`
+then takes its own fallback path after dropping `hw_io_spin_lock`: it calls
+`bpu_core_disable()` and `bpu_core_enable()` under `core->mutex_lock` (a full
+process-context power/clock/ring cycle) and finally toggles the core reset
+line (`reset_control_assert`/`deassert`).  On RDK X5 that reset toggle runs
+*after* enable and clears every register enable programmed.  `x5_write_fc`
+and the lean submit path detect the unprogrammed ring-control register
+(`RING0_CTRL`/`RING1_CTRL` low bits are not `0x3ff`) and re-run the
+atomic-safe register programming (`x5_hw_program_regs`, no sleeps; rings are
+still mapped) before their next submission.  Later submissions therefore
+work on the same open fd; resetting while other processes have in-flight
+tasks still drops those tasks (the framework clears its queues and resets
+the core).
 
 ### write_fc(inst, fc, offpos)
 
@@ -230,13 +239,13 @@ busy/working result (nonzero is what the framework tests).
 
 1. PAC mode and the shared-semaphore path are not implemented; the module
    logs once if `reserved[4]` bit 0 is set. Both are zero on RDK X5.
-2. `reset` does not reproduce the vendor's power/clock/IOMMU cycle: that
-   sequence sleeps under `hw_io_spin_lock` and wedges the SoC (see above).
-   The open reset reprograms the rings atomically. A reset on an open fd
-   leaves later submissions timing out; close and reopen the core before
-   submitting. Reset+reopen passes for a single session; do not reset a
-   shared core while other processes are active. Cold boot is the reliable
-   recovery.
+2. `reset` is delegated to the framework's own fallback (disable + enable +
+   reset line toggle) by leaving `ops.reset` NULL, rather than reproducing
+   the vendor's `ops.reset` sequence under `hw_io_spin_lock` where it sleeps
+   and wedges the SoC. Since the framework's reset-line toggle clears the
+   enable registers, the driver lazily reprograms them on the next submission
+   (see §3 reset). In-flight tasks of other users are dropped by the reset;
+   later submissions work without close/reopen.
 3. `task_buf_limit` clamps free space to
    `limit - pending`; the vendor has additional bind/slice special cases
    (including a `0x7fff` sentinel written into the last used entry) that are
@@ -264,8 +273,7 @@ busy/working result (nonzero is what the framework tests).
    without printk; the rings are allocated while the `x5_trace` parameter is on
    and freed when it goes off, so the module does not carry them at load.
    Remaining framework boundaries: multi-process mixed traffic
-   and all-priority-1 batches fail on the vendor module too; same-fd reset is
-   separate.
+   and all-priority-1 batches fail on the vendor module too.
 8. `enable` returns early on a `bpu_core_power_on` or `bpu_core_clk_on` error
    (logged) instead of logging and continuing into init as the vendor object
    does; a task-ring allocation failure after power-on also returns without a
@@ -279,11 +287,12 @@ Soak evidence: the measured numbers are inline in this document.
   Reading the window while the BPU power domain is off returns stale/zero
   data; the safe write is what caught that in the vendor object.
 - The abort path has a 100 ms bound. Never extend it without measuring:
-  `ops.reset` runs under `hw_io_spin_lock` with IRQs disabled (so it must not
-  sleep); `ops.disable` runs in process context under `core->mutex_lock` with
-  the core IRQ already disabled. On RDK X5 `CONFIG_DROBOT_LITE_MMU=y` makes
-  `ion_iommu_unmap_ion_phys()` a no-op; `ion_iommu_map_ion_phys()` (called by
-  enable, not reset) can sleep.
+  `ops.reset`, if implemented, runs under `hw_io_spin_lock` with IRQs disabled
+  (so it must not sleep); the open module leaves it NULL and relies on the
+  framework's process-context fallback. `ops.disable` runs in process context
+  under `core->mutex_lock` with the core IRQ already disabled. On RDK X5
+  `CONFIG_DROBOT_LITE_MMU=y` makes `ion_iommu_unmap_ion_phys()` a no-op;
+  `ion_iommu_map_ion_phys()` (called by enable) can sleep.
 - `read_fc` runs in hard IRQ context. No sleeps, no allocations.
 - `debugfs: /sys/kernel/debug/bpu_hw_io/regs` dumps the last-seen register
   window per core after the module has touched it.

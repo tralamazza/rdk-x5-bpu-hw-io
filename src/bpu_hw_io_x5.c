@@ -386,18 +386,17 @@ static int32_t x5_safe_reg_write(bpu_core_hw_inst_t *inst, u32 off, u32 val)
 }
 
 /*
- * Program the ring geometry.  Called with the block powered and clocked.
- * `may_map` is false from the reset path: the framework holds
- * hw_io_spin_lock with IRQs disabled there, so ion_iommu_map_ion_phys
- * (which can sleep) must not run.
+ * Program the ring control registers.  Safe in atomic context (no sleeps, no
+ * allocations): used by enable after mapping the rings and lazily after the
+ * framework's reset fallback, whose reset_control_assert/deassert runs after
+ * enable and therefore clears the registers programmed there.
  */
-static int32_t x5_hw_init(bpu_core_hw_inst_t *inst, bool may_map)
+static void x5_hw_program_regs(bpu_core_hw_inst_t *inst)
 {
 	struct device *dev = x5_dev(inst);
 	void __iomem *base = inst->base;
 	struct x5_core_state *st;
 	u32 val;
-	int ret = 0;
 
 	if (inst->burst_len == 0)
 		inst->burst_len = 4;
@@ -410,34 +409,10 @@ static int32_t x5_hw_init(bpu_core_hw_inst_t *inst, bool may_map)
 	x5_safe_reg_write(inst, X5_REG_CTRL_54, 0);
 	x5_safe_reg_write(inst, X5_REG_CTRL_58, 0);
 
-	if (!inst->task_base[0]) {
-		dev_err(dev, "bpu core task ring not allocated\n");
-		return -ENOMEM;
-	}
-
 	writel(0, base + X5_REG_RUN_CTRL);
 
 	val = readl(base + X5_REG_RING0_CTRL);
 	writel(val | X5_RING_IDX_MASK, base + X5_REG_RING0_CTRL);
-
-	if (may_map && !inst->task_map_base[1]) {
-		ret = ion_iommu_map_ion_phys(dev, inst->task_phy_base[1],
-					     inst->task_range_size + PAGE_SIZE,
-					     &inst->task_map_base[1], 0);
-		if (ret < 0) {
-			dev_err(dev, "map task ring 1 failed: %d\n", ret);
-			return ret;
-		}
-	}
-	if (may_map && !inst->task_map_base[0]) {
-		ret = ion_iommu_map_ion_phys(dev, inst->task_phy_base[0],
-					     inst->task_range_size + PAGE_SIZE,
-					     &inst->task_map_base[0], 0);
-		if (ret < 0) {
-			dev_err(dev, "map task ring 0 failed: %d\n", ret);
-			return ret;
-		}
-	}
 
 	if (inst->reserved[4] & 1) {
 		/* PAC mode is not present on RDK X5; do not guess registers. */
@@ -469,7 +444,42 @@ static int32_t x5_hw_init(bpu_core_hw_inst_t *inst, bool may_map)
 		st->nb[0] = st->nb[1] = 0;
 		spin_unlock_irqrestore(&st->book_lock, fl);
 	}
+}
 
+/*
+ * Map and program the rings.  Called in process context with the block powered
+ * and clocked, so the IOMMU mapping calls may sleep.
+ */
+static int32_t x5_hw_init(bpu_core_hw_inst_t *inst)
+{
+	struct device *dev = x5_dev(inst);
+	int ret;
+
+	if (!inst->task_base[0]) {
+		dev_err(dev, "bpu core task ring not allocated\n");
+		return -ENOMEM;
+	}
+
+	if (!inst->task_map_base[1]) {
+		ret = ion_iommu_map_ion_phys(dev, inst->task_phy_base[1],
+					     inst->task_range_size + PAGE_SIZE,
+					     &inst->task_map_base[1], 0);
+		if (ret < 0) {
+			dev_err(dev, "map task ring 1 failed: %d\n", ret);
+			return ret;
+		}
+	}
+	if (!inst->task_map_base[0]) {
+		ret = ion_iommu_map_ion_phys(dev, inst->task_phy_base[0],
+					     inst->task_range_size + PAGE_SIZE,
+					     &inst->task_map_base[0], 0);
+		if (ret < 0) {
+			dev_err(dev, "map task ring 0 failed: %d\n", ret);
+			return ret;
+		}
+	}
+
+	x5_hw_program_regs(inst);
 	return 0;
 }
 
@@ -505,7 +515,7 @@ static int32_t x5_hw_enable(bpu_core_hw_inst_t *inst)
 		return ret;
 	}
 
-	ret = x5_hw_init(inst, true);
+	ret = x5_hw_init(inst);
 	if (ret < 0) {
 		dev_err(core->dev, "bpu core hw init failed: %d\n", ret);
 	} else {
@@ -601,53 +611,6 @@ static int32_t x5_hw_disable(bpu_core_hw_inst_t *inst)
 	return ret;
 }
 
-static int32_t x5_hw_reset(bpu_core_hw_inst_t *inst)
-{
-	struct bpu_core *core;
-	struct semaphore *sem;
-	u64 deadline;
-
-	if (!inst)
-		return -EINVAL;
-	core = inst->host;
-
-	/* The framework does not gate reset; poking a never-enabled core's
-	 * registers hangs instead of failing. */
-	if (!inst->task_base[0]) {
-		dev_err(core->dev, "bpu core not enable\n");
-		return -ENODEV;
-	}
-
-	writel(5, inst->base + X5_REG_RUN_CTRL);
-	x5_safe_reg_write(inst, X5_REG_KICK, 1);
-
-	deadline = bpu_get_time_point() + X5_ABORT_TIMEOUT_NS;
-	sem = (struct semaphore *)inst->reserved[3];
-	if (sem) {
-		while (down_trylock(sem) > 0) {
-			u32 status = readl(inst->base + X5_REG_DONE_STATUS);
-
-			if (status & 0x2) {
-				writel(status, inst->base + X5_REG_DONE_STATUS);
-				break;
-			}
-			if (bpu_get_time_point() > deadline) {
-				dev_err(core->dev, "To wait dma clear done timeout\n");
-				break;
-			}
-		}
-	}
-
-	/*
-	 * The framework calls ops.reset with hw_io_spin_lock held and IRQs
-	 * disabled, so no clock/PM/IOMMU calls here: pm_runtime_get_sync and
-	 * clk_prepare_enable can sleep.  The vendor object does call them and
-	 * wedges the SoC on BPU_RESET.  This is a task-path reset only; a
-	 * power cycle is reached through close/open (disable/enable).
-	 */
-	return x5_hw_init(inst, false);
-}
-
 static void x5_ring_copy(void *dst_ring, const u8 *src, u32 start, u32 count)
 {
 	u32 cap = X5_TASK_CAPACITY;
@@ -707,7 +670,19 @@ static int32_t x5_write_fc(const bpu_core_hw_inst_t *cinst, struct bpu_fc *fc,
 	if (!ring)
 		return -ENODEV;
 
-	cap = (readl(inst->base + ctrl_reg) & X5_RING_IDX_MASK) + 1;
+	{
+		u32 ctrl_val = readl(inst->base + ctrl_reg);
+
+		/* The framework reset fallback (ops.reset == NULL) toggles
+		 * reset_control after enable, clearing every register enable
+		 * programmed.  Restore the registers before the next
+		 * submission; this path is atomic-safe and rings stay mapped. */
+		if ((ctrl_val & X5_RING_IDX_MASK) != X5_RING_IDX_MASK) {
+			x5_hw_program_regs(inst);
+			ctrl_val = readl(inst->base + ctrl_reg);
+		}
+		cap = (ctrl_val & X5_RING_IDX_MASK) + 1;
+	}
 	if (cap == 0 || cap > X5_TASK_CAPACITY)
 		cap = X5_TASK_CAPACITY;
 
@@ -1093,7 +1068,15 @@ static int x5_lean_submit(struct file *f, unsigned long arg)
 		goto out;
 	}
 
-	cap = (readl(inst->base + X5_REG_RING0_CTRL) & X5_RING_IDX_MASK) + 1;
+	{
+		u32 ctrl_val = readl(inst->base + X5_REG_RING0_CTRL);
+
+		if ((ctrl_val & X5_RING_IDX_MASK) != X5_RING_IDX_MASK) {
+			x5_hw_program_regs(inst);
+			ctrl_val = readl(inst->base + X5_REG_RING0_CTRL);
+		}
+		cap = (ctrl_val & X5_RING_IDX_MASK) + 1;
+	}
 	if (!cap || cap > X5_TASK_CAPACITY)
 		cap = X5_TASK_CAPACITY;
 	prod = readl(inst->base + X5_REG_RING0_PROD);
@@ -1441,7 +1424,14 @@ static bpu_hw_io_t x5_hw_io = {
 	.ops = {
 		.enable		= x5_hw_enable,
 		.disable	= x5_hw_disable,
-		.reset		= x5_hw_reset,
+		/*
+		 * Leave reset NULL: bpu_core_reset() only wraps ops.reset in
+		 * hw_io_spin_lock (with IRQs off), where the vendor reset's
+		 * clock/PM calls sleep and wedge the SoC.  With reset NULL the
+		 * framework's own fallback runs disable + enable + reset_control
+		 * in process context under core->mutex_lock.
+		 */
+		.reset		= NULL,
 		.set_clk	= NULL,
 		.set_volt	= NULL,
 		.write_fc	= x5_write_fc,
@@ -1524,4 +1514,4 @@ module_exit(bpu_hw_io_x5_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("RDK X5 BPU hardware I/O (open, replaces bpu_hw_io_x5.o_shipped)");
 MODULE_AUTHOR("RDK X5 open BPU project");
-MODULE_VERSION("0.1.1");
+MODULE_VERSION("0.1.2");
