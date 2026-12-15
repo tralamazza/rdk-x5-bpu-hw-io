@@ -1,0 +1,45 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+set -e
+
+KERN=6.1.83
+PKG=bpu-hw-io-x5
+KO=/lib/modules/$KERN/updates/bpu_hw_io_x5.ko
+
+if [ "$(uname -r)" != "$KERN" ]; then
+	echo "$PKG: built for kernel $KERN, running $(uname -r)" >&2
+	echo "$PKG: remove this package or rebuild it for this kernel" >&2
+	exit 1
+fi
+
+if [ ! -f "$KO" ]; then
+	echo "$PKG: missing $KO" >&2
+	exit 1
+fi
+
+if command -v depmod >/dev/null 2>&1; then
+	depmod -a "$KERN" || true
+fi
+
+if ! command -v modprobe >/dev/null 2>&1; then
+	echo "$PKG: modprobe not found; module installed but not loaded" >&2
+	exit 0
+fi
+
+# Load/reload the new module when it is not currently in use.  If another
+# process holds it, the file in updates/ takes effect at the next load/boot.
+ref=$(lsmod 2>/dev/null | awk '$1 == "bpu_hw_io_x5" { print $3 }')
+if [ -n "$ref" ] && [ "$ref" = "0" ]; then
+	rmmod bpu_hw_io_x5 2>/dev/null || true
+fi
+if [ -z "$ref" ] || [ "$ref" = "0" ]; then
+	modprobe bpu_cores 2>/dev/null || true
+	modprobe bpu_framework 2>/dev/null || true
+	if ! modprobe bpu_hw_io_x5; then
+		echo "$PKG: modprobe bpu_hw_io_x5 failed (is hobot-boot/bpu_framework installed?)" >&2
+		exit 1
+	fi
+else
+	echo "$PKG: bpu_hw_io_x5 is in use (refcount $ref); new module will load on next boot" >&2
+fi
+exit 0

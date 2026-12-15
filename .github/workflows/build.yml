@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build the dev image
-        run: docker build --platform=linux/arm64 -t rdk-x5-hw-io-dev:v1 -f Dockerfile.dev .
+        run: docker build --platform=linux/arm64 -t rdk-x5-hw-io-dev:v2 -f Dockerfile.dev .
 
       - name: Cache the pinned stock deb
         uses: actions/cache@v4
@@ -31,11 +31,20 @@ jobs:
       - name: Gate (module build, sparse, scans, ring-owner compile)
         run: PODMAN=docker ./scripts/container.sh ./scripts/check.sh
 
+      - name: Build Debian package
+        run: PODMAN=docker ./scripts/container.sh ./scripts/build-deb.sh
+
       - name: Upload the module
         uses: actions/upload-artifact@v4
         with:
           name: bpu_hw_io_x5-6.1.83.ko
           path: build/module/bpu_hw_io_x5.ko
+
+      - name: Upload the Debian package
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpu-hw-io-x5-deb
+          path: build/deb/bpu-hw-io-x5_*_arm64.deb
 
   release:
     needs: build
@@ -48,13 +57,77 @@ jobs:
         with:
           name: bpu_hw_io_x5-6.1.83.ko
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: bpu-hw-io-x5-deb
+
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mv bpu_hw_io_x5.ko bpu_hw_io_x5-6.1.83.ko
-          sha256sum bpu_hw_io_x5-6.1.83.ko
+          deb=$(ls bpu-hw-io-x5_*_arm64.deb)
+          sha256sum bpu_hw_io_x5-6.1.83.ko "$deb" > SHA256SUMS
+          cat SHA256SUMS
           gh release create "$GITHUB_REF_NAME" \
             --title "bpu_hw_io_x5 $GITHUB_REF_NAME" \
-            --notes "Out-of-tree RDK X5 BPU hardware-I/O module for stock boards on kernel 6.1.83 (vermagic 6.1.83). Built by CI (ubuntu-24.04-arm) against hobot-kernel-headers 3.0.3-20251219115258. Install and revert: scripts/install-module.sh, see README." \
-            bpu_hw_io_x5-6.1.83.ko
+            --notes "Out-of-tree RDK X5 BPU hardware-I/O module for stock boards on kernel 6.1.83 (vermagic 6.1.83). Built by CI (ubuntu-24.04-arm) against hobot-kernel-headers 3.0.3-20251219115258.
+
+          Assets: bpu_hw_io_x5-6.1.83.ko (raw module), $deb (Debian package for arm64/jammy), SHA256SUMS.
+          Install raw module: ./scripts/install-module.sh --host root@<board-ip> --download [--release $GITHUB_REF_NAME]
+          Install Debian package: apt install ./$deb (or add the signed APT repository, see README)." \
+            bpu_hw_io_x5-6.1.83.ko "$deb" SHA256SUMS
+
+  publish-apt:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bpu-hw-io-x5-deb
+          path: deb
+
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev gnupg
+
+      - name: Publish signed APT repository to gh-pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APT_GPG_PRIVATE_KEY:-}" ]; then
+            echo "APT_GPG_PRIVATE_KEY secret not configured; skipping APT repository publish"
+            exit 0
+          fi
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          rm -rf apt-repo
+          if git ls-remote --exit-code --heads "$REMOTE" gh-pages >/dev/null 2>&1; then
+            git clone --depth 1 --branch gh-pages "$REMOTE" apt-repo
+          else
+            mkdir apt-repo
+            git -C apt-repo init -b gh-pages
+            git -C apt-repo remote add origin "$REMOTE"
+          fi
+          GPG_KEY_INPUT=$(mktemp)
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" > "$GPG_KEY_INPUT"
+          APT_GPG_KEY_FILE="$GPG_KEY_INPUT" ./scripts/update-apt-repo.sh \
+            "$PWD/apt-repo" "$PWD"/deb/bpu-hw-io-x5_*_arm64.deb
+          rm -f "$GPG_KEY_INPUT"
+          git -C apt-repo add -A
+          if git -C apt-repo diff --cached --quiet; then
+            echo "APT repository unchanged"
+          else
+            git -C apt-repo commit -m "APT repo: ${GITHUB_REF_NAME}"
+            git -C apt-repo push origin HEAD:gh-pages
+          fi

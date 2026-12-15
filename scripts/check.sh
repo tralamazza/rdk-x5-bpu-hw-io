@@ -34,8 +34,11 @@ echo "== personal-path scan"
 # scratch directory or home path that must never ship. The bracketed letters
 # keep the patterns from matching this script's own source; do not "simplify"
 # them away or the scan fails on itself forever.
+# The project's own public GitHub repo/Pages URLs are allowed; other user
+# names or machine-local paths are not.
 if grep -rnE "192\.168|cu\.usbserial|/root/b[i]p|/[U]sers/|tralama[z]za" \
-	--exclude-dir=.git --exclude-dir=build --exclude-dir=.cache .; then
+	--exclude-dir=.git --exclude-dir=build --exclude-dir=.cache . |
+	grep -vE "github\.com/tralamazza/rdk-x5-bpu-hw-io|tralamazza\.github\.io/rdk-x5-bpu-hw-io|GITHUB_REPO:-tralamazza/rdk-x5-bpu-hw-io"; then
 	echo "CHECK: FAIL (a personal or machine-local path is committed above)"
 	exit 1
 fi

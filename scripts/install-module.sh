@@ -23,10 +23,14 @@
 # a cold power cycle; --verify after one says whether the boot path did its job.
 #
 # usage: scripts/install-module.sh --host root@<board-ip> [--module F]
-#        [--verify] [--revert] [--smoke-cmd 'CMD']
+#        [--download] [--release TAG] [--verify] [--revert]
+#        [--smoke-cmd 'CMD']
 #
 #   --host       ssh target, e.g. root@192.0.2.10 (required; no default)
 #   --module     the .ko to install (default build/module/bpu_hw_io_x5.ko)
+#   --download   fetch the prebuilt .ko + SHA256SUMS from GitHub Releases
+#                instead of using a local build (use --release TAG to pin a tag)
+#   --release    release tag to fetch with --download (default: latest)
 #   --verify     read-only: loaded module, modprobe resolution, boot loader,
 #                vendor modules, installed sha256 vs build, ring-owner test
 #   --revert     remove our module and load the vendor's again. Our module and
@@ -42,13 +46,21 @@ BOARD=${BOARD:-}
 MOD=$ROOT/build/module/bpu_hw_io_x5.ko
 MODE=install
 SMOKE_CMD=${SMOKE_CMD:-}
+DOWNLOAD=0
+RELEASE_TAG=${RELEASE_TAG:-latest}
+GITHUB_REPO=${GITHUB_REPO:-tralamazza/rdk-x5-bpu-hw-io}
 
-usage() { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() {
+	awk 'NR > 1 { if ($0 !~ /^#/) exit; sub(/^# ?/, ""); print }' "$0"
+	exit 2
+}
 
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--host) BOARD=${2:-}; shift 2 ;;
 	--module) MOD=${2:-}; shift 2 ;;
+	--download) DOWNLOAD=1; shift ;;
+	--release) RELEASE_TAG=${2:-}; shift 2 ;;
 	--verify) MODE=verify; shift ;;
 	--revert) MODE=revert; shift ;;
 	--smoke-cmd) SMOKE_CMD=${2:-}; shift 2 ;;
@@ -73,6 +85,37 @@ NOTES=()
 FAILED=0
 
 say() { printf '%s\n' "$*"; printf '%s\n' "$*" >>"$LOG"; }
+
+if [ "$DOWNLOAD" = 1 ] && [ "$MODE" != revert ]; then
+	if ! command -v curl >/dev/null 2>&1; then
+		say "install-module: --download needs curl"
+		exit 2
+	fi
+	DL_DIR=$ROOT/build/download
+	DL_NAME=bpu_hw_io_x5-6.1.83.ko
+	if [ "$RELEASE_TAG" = latest ]; then
+		DL_BASE=https://github.com/$GITHUB_REPO/releases/latest/download
+	else
+		DL_BASE=https://github.com/$GITHUB_REPO/releases/download/$RELEASE_TAG
+	fi
+	mkdir -p "$DL_DIR"
+	say "== download $DL_BASE/$DL_NAME ($RELEASE_TAG)"
+	if ! curl -fsSL --retry 3 -o "$DL_DIR/$DL_NAME.part" "$DL_BASE/$DL_NAME" ||
+	   ! curl -fsSL --retry 3 -o "$DL_DIR/SHA256SUMS" "$DL_BASE/SHA256SUMS"; then
+		rm -f "$DL_DIR/$DL_NAME.part"
+		say "install-module: release download failed"
+		exit 2
+	fi
+	mv "$DL_DIR/$DL_NAME.part" "$DL_DIR/$DL_NAME"
+	if ! awk -v f="$DL_NAME" '$2 == f { print }' "$DL_DIR/SHA256SUMS" 	     > "$DL_DIR/$DL_NAME.sha256" ||
+	   [ ! -s "$DL_DIR/$DL_NAME.sha256" ] ||
+	   ! ( cd "$DL_DIR" && shasum -a 256 -c "$DL_NAME.sha256" >/dev/null ); then
+		say "install-module: SHA256SUMS verification failed for $DL_NAME"
+		exit 2
+	fi
+	MOD=$DL_DIR/$DL_NAME
+	say "  $DL_NAME downloaded and sha256 verified"
+fi
 
 gate() { # gate NAME PASS|FAIL|SKIP NOTE
 	NAMES+=("$1"); STATES+=("$2"); NOTES+=("$3")

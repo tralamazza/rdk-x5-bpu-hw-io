@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+set -e
+
+KERN=6.1.83
+KO=/lib/modules/$KERN/updates/bpu_hw_io_x5.ko
+
+case "$1" in
+remove|upgrade|deconfigure)
+	if [ -f "$KO" ]; then
+		src=$(modinfo -F srcversion "$KO" 2>/dev/null || true)
+		loaded=$(cat /sys/module/bpu_hw_io_x5/srcversion 2>/dev/null || true)
+		ref=$(lsmod 2>/dev/null | awk '$1 == "bpu_hw_io_x5" { print $3 }')
+		if [ -n "$src" ] && [ "$loaded" = "$src" ] && [ "$ref" = "0" ]; then
+			rmmod bpu_hw_io_x5 2>/dev/null || true
+		fi
+	fi
+	rm -f "$KO"
+	if command -v depmod >/dev/null 2>&1; then
+		depmod -a "$KERN" || true
+	fi
+	if ! lsmod 2>/dev/null | grep -q '^bpu_hw_io_x5 '; then
+		modprobe bpu_hw_io_x5 2>/dev/null || true
+	fi
+	;;
+esac
+exit 0

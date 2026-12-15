@@ -6,7 +6,7 @@
 
 RUN := ./scripts/container.sh
 
-.PHONY: all fetch module sparse ring-owner check check-board revert-board clean distclean
+.PHONY: all fetch module deb sparse ring-owner check check-board revert-board clean distclean
 
 all: module
 
@@ -15,6 +15,9 @@ fetch:
 
 module:
 	$(RUN) ./scripts/build-module.sh
+
+deb: module
+	$(RUN) ./scripts/build-deb.sh
 
 sparse:
 	$(RUN) ./scripts/check-sparse.sh

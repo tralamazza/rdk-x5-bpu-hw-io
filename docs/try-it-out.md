@@ -6,6 +6,18 @@ plus the stock kernel headers on the board. Everything below writes
 `root@<board-ip>`; substitute the board's real address - this repo stores no
 board address anywhere, on purpose.
 
+## 0. Prebuilt (no local build)
+
+Releases include the `.ko`, `.deb`, and `SHA256SUMS`:
+
+```sh
+./scripts/install-module.sh --host root@<board-ip> --download
+# or on the board:
+sudo apt install ./bpu-hw-io-x5_<version>_arm64.deb
+```
+
+The signed APT repository instructions are in README ("Prebuilt install").
+
 ## 1. Build
 
 Off the board (container, arm64 Linux or Apple silicon):
@@ -13,6 +25,7 @@ Off the board (container, arm64 Linux or Apple silicon):
 ```sh
 make fetch     # downloads + MD5-verifies one 26 MB deb -> .cache/stock/...
 make module    # build/module/bpu_hw_io_x5.ko
+make deb       # build/deb/bpu-hw-io-x5_<version>_arm64.deb
 make sparse    # types, address spaces, lock context
 ```
 

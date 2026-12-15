@@ -6,7 +6,7 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PODMAN=${PODMAN:-podman}
 # Bump the tag when Dockerfile.dev changes: the image is only built when the name
 # is missing, so a stale tag silently keeps the old package set.
-IMAGE=${IMAGE:-rdk-x5-hw-io-dev:v1}
+IMAGE=${IMAGE:-rdk-x5-hw-io-dev:v2}
 
 if ! $PODMAN info >/dev/null 2>&1; then
     echo "== starting podman machine" >&2
