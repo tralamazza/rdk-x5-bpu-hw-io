@@ -268,14 +268,19 @@ the previous call; it has no 1 s staleness window:
    id-less error completions and retire normal completions; the vendor read
    path only uses its record/nb logic in the `hw_prio_en` branch, so this is
    an extra mechanism in the open module, not an omitted vendor feature.
-5. The vendor object invokes the optional `struct bpu_extra_ops` callbacks
-   reached through `core->host->extra_ops`: `init` and `post_init` during
-   init, `deinit` during disable/reset, and `report` on the error path. The
-   upstream framework also calls `extra_ops->report` from `bpu_sched.c`. The
-   open module calls none of them. No module in the stock RDK X5
-   `/lib/modules` tree other than `bpu_framework` references
-   `bpu_extra_ops_register`, so this only matters if an out-of-tree module
-   registers `extra_ops`.
+5. `extra_ops` callbacks are invoked like the vendor object: `init` and
+   `post_init` during `x5_hw_init` (enable and the reset fallback's enable),
+   `deinit` early in disable (including the reset fallback's disable), and
+   `report` on the error path with `info = 0`, `data = (info0 << 32) | info1`
+   from registers 0x5c/0x60, and `error = 2`. Callbacks are skipped when
+   `reserved[4]` bit 1 is set (zero on X5), matching the vendor. `post_init`
+   is followed by the vendor's one-completion drain and RUN_CTRL clear.
+   Caveat: the framework reset fallback runs the reset-line toggle after
+   enable, so register writes made by `init`/`post_init` during enable are
+   cleared by that toggle; the lazy register restore after reset only
+   reprograms the hw-io registers and does not call the callbacks a second
+   time. No module in the stock RDK X5 `/lib/modules` tree other than
+   `bpu_framework` references `bpu_extra_ops_register`.
 6. `cmd` return values differ (see §3): the vendor returns activity for
    BUSY_STATE, `consumer0 + 1` or the pending-estimate health result for
    WORK_STATE, and 0 for UPDATE_STATE; the open module returns

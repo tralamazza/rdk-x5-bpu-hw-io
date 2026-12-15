@@ -132,6 +132,8 @@ _Static_assert(offsetof(struct bpu_fc, fc_data) == 0x40, "bpu_fc.fc_data offset"
 _Static_assert(offsetof(struct bpu_fc, index) == 0x60, "bpu_fc.index offset");
 _Static_assert(offsetof(struct bpu_fc, bind) == 0x64, "bpu_fc.bind offset");
 _Static_assert(offsetof(struct bpu_core, dev) == 0x10, "bpu_core.dev offset");
+_Static_assert(offsetof(struct bpu_core, host) == 0x18, "bpu_core.host offset");
+_Static_assert(offsetof(struct bpu, extra_ops) == 0x80, "bpu.extra_ops offset");
 
 static struct x5_core_state x5_cores[X5_MAX_CORES];
 static struct dentry *x5_debugfs;
@@ -385,6 +387,47 @@ static int32_t x5_safe_reg_write(bpu_core_hw_inst_t *inst, u32 off, u32 val)
 	return -EIO;
 }
 
+/* Optional extra_ops registered by another module (vendor hw-io calls them
+ * through core->host->extra_ops).  X5 reserved[4] bit 1 is zero; the vendor
+ * skips these callbacks on the shared-semaphore path, so do the same. */
+static const struct bpu_extra_ops *
+x5_extra_ops(const bpu_core_hw_inst_t *inst)
+{
+	const struct bpu_core *core = inst->host;
+	const struct bpu *bpu;
+
+	if (!core)
+		return NULL;
+	bpu = READ_ONCE(core->host);
+	if (!bpu)
+		return NULL;
+	return READ_ONCE(bpu->extra_ops);
+}
+
+static bool x5_extra_ops_enabled(const bpu_core_hw_inst_t *inst)
+{
+	return !(inst->reserved[4] & 2);
+}
+
+static void x5_extra_report_error(bpu_core_hw_inst_t *inst, u32 info0, u32 info1)
+{
+	const struct bpu_extra_ops *ops;
+	int ret;
+
+	if (!x5_extra_ops_enabled(inst))
+		return;
+	ops = x5_extra_ops(inst);
+	if (!ops || !ops->report)
+		return;
+	ret = ops->report(inst->host, 0,
+			  ((u64)info0 << 32) | (u64)info1, 2);
+	if (ret < 0)
+		dev_err(x5_dev(inst), "bpu core report fusa info failed\n");
+}
+
+static int32_t x5_read_fc(const bpu_core_hw_inst_t *cinst, uint32_t *hw_id,
+			  uint32_t *err);
+
 /*
  * Program the ring control registers.  Safe in atomic context (no sleeps, no
  * allocations): used by enable after mapping the rings and lazily after the
@@ -453,11 +496,19 @@ static void x5_hw_program_regs(bpu_core_hw_inst_t *inst)
 static int32_t x5_hw_init(bpu_core_hw_inst_t *inst)
 {
 	struct device *dev = x5_dev(inst);
+	const struct bpu_extra_ops *ops;
 	int ret;
 
 	if (!inst->task_base[0]) {
 		dev_err(dev, "bpu core task ring not allocated\n");
 		return -ENOMEM;
+	}
+
+	ops = x5_extra_ops_enabled(inst) ? x5_extra_ops(inst) : NULL;
+	if (ops && ops->init) {
+		ret = ops->init(inst->host);
+		if (ret < 0)
+			dev_err(dev, "bpu core init fusa failed: %d\n", ret);
 	}
 
 	if (!inst->task_map_base[1]) {
@@ -480,6 +531,19 @@ static int32_t x5_hw_init(bpu_core_hw_inst_t *inst)
 	}
 
 	x5_hw_program_regs(inst);
+
+	if (ops && ops->post_init) {
+		u32 dummy_id = 0, dummy_err = 0;
+
+		writel(1, inst->base + X5_REG_RUN_CTRL);
+		ret = ops->post_init(inst->host);
+		if (ret < 0)
+			dev_err(dev, "bpu core post init fusa failed: %d\n",
+				ret);
+		/* Vendor drains one completion/status after post_init. */
+		(void)x5_read_fc(inst, &dummy_id, &dummy_err);
+		writel(0, inst->base + X5_REG_RUN_CTRL);
+	}
 	return 0;
 }
 
@@ -580,6 +644,13 @@ static int32_t x5_hw_disable(bpu_core_hw_inst_t *inst)
 		x5_ring_unmap(inst, 0);
 		x5_ring_unmap(inst, 1);
 		spin_unlock_irqrestore(&x5_ring_lock, fl);
+	}
+
+	if (x5_extra_ops_enabled(inst)) {
+		const struct bpu_extra_ops *ops = x5_extra_ops(inst);
+
+		if (ops && ops->deinit)
+			ops->deinit(inst->host);
 	}
 
 	writel(5, inst->base + X5_REG_RUN_CTRL);
@@ -902,11 +973,15 @@ static int32_t x5_read_fc(const bpu_core_hw_inst_t *cinst, uint32_t *hw_id,
 
 	if (x5_lean_active(inst)) {
 		if (status & 0x4) {
+			u32 info0 = readl(inst->base + 0x5c);
+			u32 info1 = readl(inst->base + 0x60);
+
 			dev_err(x5_dev(inst),
-				"BPU lean error status 0x%x id 0x%x\n",
-				status, id);
+				"BPU lean error status 0x%x id 0x%x info 0x%x/0x%x\n",
+				status, id, info0, info1);
 			/* Kick the core out of the error latch. */
 			x5_safe_reg_write(inst, X5_REG_KICK, 1);
+			x5_extra_report_error(inst, info0, info1);
 		}
 		/* Like the framework path, an event with no completed id is
 		 * not a completion: DMA-clear/spurious events must not wake a
@@ -936,6 +1011,7 @@ static int32_t x5_read_fc(const bpu_core_hw_inst_t *cinst, uint32_t *hw_id,
 			status, id, info0, info1);
 		/* Kick the core out of the error latch, as the reference does. */
 		x5_safe_reg_write(inst, X5_REG_KICK, 1);
+		x5_extra_report_error(inst, info0, info1);
 
 		/*
 		 * The hardware may report an error without a usable task id.
@@ -1514,4 +1590,4 @@ module_exit(bpu_hw_io_x5_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("RDK X5 BPU hardware I/O (open, replaces bpu_hw_io_x5.o_shipped)");
 MODULE_AUTHOR("RDK X5 open BPU project");
-MODULE_VERSION("0.1.3");
+MODULE_VERSION("0.1.4");

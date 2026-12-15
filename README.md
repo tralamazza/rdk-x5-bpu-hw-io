@@ -80,7 +80,7 @@ is at `/sys/kernel/debug/bpu_hw_io/regs`.
 
 ```
 src/      module source: hw-io layer, ABI mirrors, register map
-tests/    ring_owner.c, reset_check.c (device checks), atomic_context.py (static scan)
+tests/    ring_owner.c, reset_check.c, extra_ops_test.c (device checks), atomic_context.py (static scan)
 scripts/  fetch-stock, build-module, check-sparse, check, install-module
 docs/     bpu-hw-io-spec.md, provenance.md, try-it-out.md
 ```

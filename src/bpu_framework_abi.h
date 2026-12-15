@@ -16,6 +16,9 @@
 #include <linux/list.h>
 #include <linux/device.h>
 #include <linux/ktime.h>
+#include <linux/atomic.h>
+#include <linux/miscdevice.h>
+#include <linux/timer.h>
 
 #define BPU_HW_IO_VERSION	0xFFFF0001u
 #define MAX_HW_FIFO_NUM		8
@@ -122,8 +125,32 @@ typedef struct bpu_hw_io_t {
 	bpu_hw_ops_t ops;
 } bpu_hw_io_t;
 
+struct bpu_core;
+
+/*
+ * Extended callbacks registered by another module through
+ * bpu_extra_ops_register() (upstream bpu.h).  The vendor hw-io object invokes
+ * them through core->host->extra_ops; note that the vendor calls init/post_init
+ * from its reset path with hw_io_spin_lock held, so callbacks must be
+ * atomic-safe.
+ */
+struct bpu_extra_ops {
+	int32_t (*init)(const struct bpu_core *core);
+	int32_t (*post_init)(const struct bpu_core *core);
+	int32_t (*report)(const struct bpu_core *core, uint32_t info,
+			  uint64_t data, uint32_t error);
+	void (*deinit)(const struct bpu_core *core);
+};
+
+/* Prefix of struct bpu that the hw-io layer touches (extra_ops @0x80). */
+struct bpu {
+	struct miscdevice miscdev;
+	atomic_t open_counter;
+	struct timer_list sched_timer;
+	struct bpu_extra_ops *extra_ops;
+};
+
 /* Prefix of struct bpu_core that the hw-io layer touches. */
-struct bpu;
 struct bpu_core {
 	struct list_head node;		/* 0x00 */
 	struct device *dev;		/* 0x10 */
@@ -134,6 +161,8 @@ struct bpu_core {
 /* Symbols exported by the GPL framework modules. */
 int32_t bpu_hw_io_register(bpu_hw_io_t *hw_io);
 int32_t bpu_hw_io_unregister(bpu_hw_io_t *hw_io);
+int32_t bpu_extra_ops_register(struct bpu_extra_ops *ops);
+void bpu_extra_ops_unregister(const struct bpu_extra_ops *ops);
 int32_t bpu_core_power_on(const struct bpu_core *core);
 int32_t bpu_core_clk_on(const struct bpu_core *core);
 int32_t bpu_core_clk_off(const struct bpu_core *core);
