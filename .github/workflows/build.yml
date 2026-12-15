@@ -70,6 +70,7 @@ jobs:
           sha256sum bpu_hw_io_x5-6.1.83.ko "$deb" > SHA256SUMS
           cat SHA256SUMS
           gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
             --title "bpu_hw_io_x5 $GITHUB_REF_NAME" \
             --notes "Out-of-tree RDK X5 BPU hardware-I/O module for stock boards on kernel 6.1.83 (vermagic 6.1.83). Built by CI (ubuntu-24.04-arm) against hobot-kernel-headers 3.0.3-20251219115258.
 
