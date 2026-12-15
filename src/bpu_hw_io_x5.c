@@ -37,29 +37,45 @@
 #define X5_ABORT_TIMEOUT_NS	100000000ULL	/* 100 ms, as the reference object */
 
 static int x5_dbg;
-module_param(x5_dbg, int, 0644);
+static int x5_dbg_left;
+
+static int x5_dbg_set(const char *val, const struct kernel_param *kp)
+{
+	int v, ret = kstrtoint(val, 10, &v);
+
+	if (ret)
+		return ret;
+	WRITE_ONCE(x5_dbg, v);
+	return 0;
+}
+
+static int x5_dbg_get(char *buffer, const struct kernel_param *kp)
+{
+	return sprintf(buffer, "%d\n", data_race(READ_ONCE(x5_dbg)));
+}
+
+module_param_call(x5_dbg, x5_dbg_set, x5_dbg_get, &x5_dbg, 0644);
 MODULE_PARM_DESC(x5_dbg, "verbose hw-io tracing: the print budget (5000 lines) is taken "
 			 "from this value when the module loads; writing it later gates "
 			 "printing, it does not refill the budget");
-static int x5_dbg_left;
 
 /*
  * The log budget is deliberately unsynchronized: `x5_dbg` is written by the 0644
  * parameter and read here from the IRQ path, and `x5_dbg_left` - filled once at
  * init from the insmod value - is decremented from both contexts with no lock. A
  * lost decrement or one stale read costs a line of tracing, which is the whole
- * cost, so data_race() marks the pair as intentional rather than leaving a race
- * detector to guess.
+ * cost, so READ_ONCE/WRITE_ONCE and data_race() mark the pair as intentional
+ * rather than leaving a race detector to guess.
  */
 static void x5_dbg_log(const char *fmt, ...)
 {
 	va_list ap;
 	int left;
 
-	left = data_race(x5_dbg_left);
-	if (!data_race(x5_dbg) || left <= 0)
+	left = READ_ONCE(x5_dbg_left);
+	if (!data_race(READ_ONCE(x5_dbg)) || left <= 0)
 		return;
-	data_race(x5_dbg_left = left - 1);
+	WRITE_ONCE(x5_dbg_left, left - 1);
 	va_start(ap, fmt);
 	vprintk(fmt, ap);
 	va_end(ap);
@@ -88,7 +104,7 @@ static void x5_ev(struct x5_core_state *st, u32 type, u32 id, u32 status,
 	 * and the access that actually matters is the `!st->events` re-check under
 	 * ev_lock below. Writes are WRITE_ONCE so a reader can never be shown a
 	 * value the compiler kept in a register. */
-	if (!data_race(x5_trace) || !st)
+	if (!data_race(READ_ONCE(x5_trace)) || !st)
 		return;
 	spin_lock_irqsave(&st->ev_lock, fl);
 	if (!st->events) {	/* rings went away: tracing turned off */
@@ -183,7 +199,7 @@ static void x5_events_off(void)
 	int i;
 
 	WRITE_ONCE(x5_trace, 0);
-	pool = x5_ev_pool;
+	pool = READ_ONCE(x5_ev_pool);
 	for (i = 0; i < X5_MAX_CORES; i++) {
 		spin_lock_irqsave(&x5_cores[i].ev_lock, fl);
 		x5_cores[i].events = NULL;
@@ -203,17 +219,22 @@ static int x5_trace_set(const char *val, const struct kernel_param *kp)
 	if (ret)
 		return ret;
 	mutex_lock(&x5_ev_pool_lock);
-	if (!x5_events_ready)
+	if (!READ_ONCE(x5_events_ready))
 		WRITE_ONCE(x5_trace, v); /* insmod param: init allocates the rings */
-	else if (v && !x5_trace)
+	else if (v && !data_race(READ_ONCE(x5_trace)))
 		ret = x5_events_on();
-	else if (!v && x5_trace)
+	else if (!v && data_race(READ_ONCE(x5_trace)))
 		x5_events_off();
 	mutex_unlock(&x5_ev_pool_lock);
 	return ret;
 }
 
-module_param_call(x5_trace, x5_trace_set, param_get_int, &x5_trace, 0644);
+static int x5_trace_get(char *buffer, const struct kernel_param *kp)
+{
+	return sprintf(buffer, "%d\n", data_race(READ_ONCE(x5_trace)));
+}
+
+module_param_call(x5_trace, x5_trace_set, x5_trace_get, &x5_trace, 0644);
 MODULE_PARM_DESC(x5_trace, "low-overhead event ring (no printk); the rings are allocated only while this is on");
 
 struct x5_core_state *x5_state_for(bpu_core_hw_inst_t *inst)
@@ -223,8 +244,8 @@ struct x5_core_state *x5_state_for(bpu_core_hw_inst_t *inst)
 	if (!inst || inst->index < 0 || inst->index >= X5_MAX_CORES)
 		return NULL;
 	st = &x5_cores[inst->index];
-	st->inst = inst;
-	st->base = inst->base;
+	WRITE_ONCE(st->inst, inst);
+	WRITE_ONCE(st->base, inst->base);
 	return st;
 }
 
@@ -591,8 +612,8 @@ static int32_t x5_hw_enable(bpu_core_hw_inst_t *inst)
 		 * x5_lean_submit, which checks ring_off under the same lock. */
 		spin_lock_irqsave(&x5_ring_lock, fl);
 		if (st) {
-			st->powered = true;
-			st->ring_off = false;
+			WRITE_ONCE(st->powered, true);
+			WRITE_ONCE(st->ring_off, false);
 		}
 		WRITE_ONCE(x5_lean.inst, inst);
 		spin_unlock_irqrestore(&x5_ring_lock, fl);
@@ -635,8 +656,8 @@ static int32_t x5_hw_disable(bpu_core_hw_inst_t *inst)
 		/* No submission may touch the rings after this point. */
 		spin_lock_irqsave(&x5_ring_lock, fl);
 		if (st) {
-			st->powered = false;
-			st->ring_off = true;
+			WRITE_ONCE(st->powered, false);
+			WRITE_ONCE(st->ring_off, true);
 		}
 		/* The rings are about to be unmapped and freed: end any lean
 		 * session using them and stop advertising the core to ATTACH. */
@@ -857,8 +878,10 @@ static int32_t x5_write_fc(const bpu_core_hw_inst_t *cinst, struct bpu_fc *fc,
 
 		x5_ev(st, X5_EV_WRITE, fc->hw_id, (u32)nwrite,
 		      (prio & 1u) | (ring_sel << 8), start, new_start,
-		      st ? st->rec[0] : 0, st ? st->rec[1] : 0,
-		      st ? st->nb[0] : 0, st ? st->nb[1] : 0,
+		      st ? data_race(READ_ONCE(st->rec[0])) : 0,
+		      st ? data_race(READ_ONCE(st->rec[1])) : 0,
+		      st ? data_race(READ_ONCE(st->nb[0])) : 0,
+		      st ? data_race(READ_ONCE(st->nb[1])) : 0,
 		      inst->hw_prio_en);
 	}
 	writel(prod_val, inst->base + prod_reg);
@@ -887,9 +910,9 @@ static void x5_hw1_book(bpu_core_hw_inst_t *inst, struct x5_core_state *st,
 	p = (id >> X5_PRIO_OFFSET) & 1u;
 	x26 = ((id & 0x7fff8000u) == 0u) ? 1u : 0u;
 
+	spin_lock_irqsave(&st->book_lock, fl);
 	x5_ev(st, X5_EV_HW1, id, 0, p, x26, st->rec[0], st->rec[1],
 	      st->nb[0], st->nb[1], 0, 0);
-	spin_lock_irqsave(&st->book_lock, fl);
 	x5_dbg_log("x5dbg hw1 id=%x p=%u x26=%u rec=%x/%x nb=%x/%x\n",
 		   id, p, x26, st->rec[0], st->rec[1], st->nb[0], st->nb[1]);
 	if (id >= st->nb[x26]) {
@@ -1357,12 +1380,14 @@ static const struct file_operations x5_lean_fops = {
 /* Update the per-core progress snapshot; returns true when it changed. */
 static bool x5_progress(struct x5_core_state *st, u32 a, u32 c, u32 e)
 {
-	bool changed = a != st->last_cons0 || c != st->last_cons1 ||
-		       e != st->last_heartbeat;
+	u32 old_cons0 = data_race(READ_ONCE(st->last_cons0));
+	u32 old_cons1 = data_race(READ_ONCE(st->last_cons1));
+	u32 old_hb = data_race(READ_ONCE(st->last_heartbeat));
+	bool changed = a != old_cons0 || c != old_cons1 || e != old_hb;
 
-	st->last_cons0 = a;
-	st->last_cons1 = c;
-	st->last_heartbeat = e;
+	WRITE_ONCE(st->last_cons0, a);
+	WRITE_ONCE(st->last_cons1, c);
+	WRITE_ONCE(st->last_heartbeat, e);
 	return changed;
 }
 
@@ -1420,10 +1445,11 @@ static int x5_debugfs_show(struct seq_file *s, void *unused)
 
 	for (i = 0; i < X5_MAX_CORES; i++) {
 		struct x5_core_state *st = &x5_cores[i];
+		void __iomem *base = data_race(READ_ONCE(st->base));
 
-		if (!st->base)
+		if (!base)
 			continue;
-		if (!st->powered) {
+		if (!data_race(READ_ONCE(st->powered))) {
 			seq_printf(s, "core %u: powered off (registers not read)\n",
 				   i);
 			continue;
@@ -1431,7 +1457,7 @@ static int x5_debugfs_show(struct seq_file *s, void *unused)
 		seq_printf(s, "core %u\n", i);
 		for (off = 0; off <= 0xbc; off += 4)
 			seq_printf(s, "  0x%03x: 0x%08x\n", off,
-				   readl(st->base + off));
+				   readl(base + off));
 	}
 	seq_printf(s, "lean: attached=%d dropped=%u\n",
 		   data_race(READ_ONCE(x5_lean.attached)),
@@ -1456,7 +1482,7 @@ static int x5_events_show(struct seq_file *s, void *unused)
 		unsigned long fl;
 		u32 n, j, count;
 
-		if (!st->base)
+		if (!data_race(READ_ONCE(st->base)))
 			continue;
 		spin_lock_irqsave(&st->ev_lock, fl);
 		if (!st->events) {
@@ -1534,7 +1560,7 @@ static int __init bpu_hw_io_x5_init(void)
 			return ret;
 		}
 	}
-	x5_events_ready = true;
+	WRITE_ONCE(x5_events_ready, true);
 	x5_dbg_left = x5_dbg ? 5000 : 0;
 
 	x5_debugfs = debugfs_create_dir("bpu_hw_io", NULL);
@@ -1557,7 +1583,7 @@ static int __init bpu_hw_io_x5_init(void)
 		debugfs_remove_recursive(x5_debugfs);
 		x5_debugfs = NULL;
 		x5_events_off();
-		x5_events_ready = false;
+		WRITE_ONCE(x5_events_ready, false);
 		return ret;
 	}
 	ret = misc_register(&x5_lean.misc);
@@ -1567,7 +1593,7 @@ static int __init bpu_hw_io_x5_init(void)
 		debugfs_remove_recursive(x5_debugfs);
 		x5_debugfs = NULL;
 		x5_events_off();
-		x5_events_ready = false;
+		WRITE_ONCE(x5_events_ready, false);
 		return ret;
 	}
 	return 0;
@@ -1577,7 +1603,7 @@ static void __exit bpu_hw_io_x5_exit(void)
 {
 	misc_deregister(&x5_lean.misc);
 	x5_events_off();
-	x5_events_ready = false;
+	WRITE_ONCE(x5_events_ready, false);
 	x5_hw_io.version = 0;
 	bpu_hw_io_unregister(&x5_hw_io);
 	debugfs_remove_recursive(x5_debugfs);
@@ -1590,4 +1616,4 @@ module_exit(bpu_hw_io_x5_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("RDK X5 BPU hardware I/O (open, replaces bpu_hw_io_x5.o_shipped)");
 MODULE_AUTHOR("RDK X5 open BPU project");
-MODULE_VERSION("0.1.4");
+MODULE_VERSION("0.1.5");
