@@ -1,0 +1,39 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Origin: bpu-hw-io-x5
+Label: bpu-hw-io-x5
+Suite: jammy
+Codename: jammy
+Date: Tue, 15 Dec 2026 15:07:58 GMT
+Architectures: arm64
+Components: main
+Description: Open BPU hardware-I/O module for the RDK X5
+MD5Sum:
+ 163462d3519835914f7bd962523aaede 738 main/binary-arm64/Packages
+ a90a9cd221dbbfc3b40ccc29bf1cdf6e 506 main/binary-arm64/Packages.gz
+ 01f341926cebc2de70bfd32479db5e00 645 main/binary-arm64/Release
+SHA1:
+ 2b004a2d91d5d7b7fb7b99d20fb5d865e67b6c6c 738 main/binary-arm64/Packages
+ 78c1579c71a1a10cc7704d83a75cb018d7135544 506 main/binary-arm64/Packages.gz
+ 7ae4c198f5fbbfd67ed2daa4750640c15625cdd4 645 main/binary-arm64/Release
+SHA256:
+ c0d8115c35a00876b5b0752afb026e29f89c2cc5dec72dfcfb315fafe3907039 738 main/binary-arm64/Packages
+ 2ae53375d8bc703d5d8bcda62ac876efd488b8a9d62b53daec4d5c17f06a3f0d 506 main/binary-arm64/Packages.gz
+ 58bd98d85a39614c7bb4f369fc488f1578561b4f5680481889a7d5e0f57bea57 645 main/binary-arm64/Release
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEEK2g+0an6Gu/qMPca/h/EnjCm4zIFAmshV84ACgkQ/h/EnjCm
+4zKorA//XhYUem+PmLwkWYga0m98WixiXqe/XDNsppf65rjBxzBqEEUeNuiCIS3K
+J7SZi9W3CVqOW2q9JI6VedBh3p5JireW3BR6ZygMo1gm8KPu8Vfeke7F9NuAWxzl
+Xk4aBF71ZMhSBKne9YCjNNvkr0p85UK/9/TO5Lqc9upFsm9AilTWqyFwSQ06TA3W
+2Hex/3ytOLLsPDgSAYbaUnqe5+43QMIywcj3bLCJQWVat0tA71O/h6B3yxfwWi/1
+F07kOTyycWYK4BNyZEFPHcuU1wvl/xd2rFLqIAhRF+BUGAGPb8jhSmXJQT5XVWO1
+0MyXaZ4qE4WkRv5EnfErrdnXVVlyTYe/RXDzlrWgu6w2ZDPQnzFqupD0rUU+YhUm
+hkj8IpV2qOaU254DIOM7LVFwRLpkM8+pFTqFHSnf2w52OJAD3Ovbb/1sfHormDGh
+/l7UqCbfI7II/q3yYxqKc0Dz88r3zGE73XfebDDU32N5r1Of4C3qEGLT9BuiI20g
+QJYRa8Pez+a4BuoX2zhA46QdWdY1ZMqXw6wZoKhms2KHvb5cZFWEsHGV2eee1ZqL
+jUS2DPT8JMyXrgVGBzvmGNjAq9bUuvaIzw6QPs1PSjhZSumAu21OhWBUYgbyy6NK
+VkLFQQ1L7pHlDIEQCTpnC6/J2Rg0yTOkqn8H0MLd1j/QXaRKQ5A=
+=5RGl
+-----END PGP SIGNATURE-----
