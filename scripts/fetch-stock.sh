@@ -20,6 +20,18 @@ PINNED=(
   "hobot-kernel-headers 3.0.3-20251219115258 d5258fbb4e75bcc1a4243ba37ad55b66"
 )
 
+HDRS="$CACHE/linux-headers-6.1.83"
+PREPARED_MARKER="$CACHE/.prepared-6.1.83"
+
+# Cache fast path: the prepared header tree plus host tools are all the
+# module build needs.  Skip download/extract/prepare when present.
+if [ -f "$PREPARED_MARKER" ] && [ -x "$HDRS/scripts/basic/fixdep" ] && \
+   [ -x "$HDRS/scripts/mod/modpost" ] && [ -f "$HDRS/Kbuild" ]; then
+  echo "== prepared header tree already present"
+  du -sh "$HDRS"
+  exit 0
+fi
+
 mkdir -p "$CACHE"
 echo "== fetching package index"
 curl -fsSL --retry 3 "$INDEX_URL" -o "$CACHE/Packages.new"
@@ -92,21 +104,31 @@ for rec in "${RECORDS[@]}"; do
 done
 
 echo "== extracting kernel headers"
-rm -rf "$CACHE/linux-headers-6.1.83"
-cp -a "$CACHE/root-hobot-kernel-headers/usr/src/linux-headers-6.1.83" \
-      "$CACHE/linux-headers-6.1.83"
+rm -rf "$HDRS"
+cp -a "$CACHE/root-hobot-kernel-headers/usr/src/linux-headers-6.1.83" "$HDRS"
+rm -rf "$CACHE"/root-*
+
+# The stock deb ships full source Makefiles plus pre-generated headers, but
+# omits the top-level Kbuild.  Without it, prepare0's
+# `make -f scripts/Makefile.build obj=. prepare` includes the top-level
+# Makefile instead of Kbuild and recurses forever.  The generated headers are
+# already shipped, so a no-op prepare target is enough.
+cat > "$HDRS/Kbuild" <<'EOF'
+# SPDX-License-Identifier: GPL-2.0
+PHONY += prepare
+prepare:
+	@:
+EOF
 
 # The stock deb ships the header tree without kbuild's own host tools (no
 # fixdep, no modpost), and `make -C <tree> M=<module> modules` does not build
-# them by itself. Build them once at extraction time - the same set the
-# reference build environment has - or the module build dies on
-# "scripts/basic/fixdep: not found". This walk over the whole tree is slow
-# (tens of minutes on four cores); it is why the .cache/ tree is kept.
-# -j here is safe on its own (peak a few hundred MB per cc1) but do NOT run
-# other kernel compiles concurrently on a <=4 GiB VM - that is how cc1 gets
-# OOM-killed.
-echo "== preparing kbuild tools (modules_prepare)"
-make -C "$CACHE/linux-headers-6.1.83" ARCH=arm64 -j"$(nproc)" modules_prepare >/dev/null
+# them by itself. Build them once at extraction time with prepare0 (not
+# modules_prepare: arm64's prepare also tries to rebuild the prebuilt vDSO
+# and the header package omits its sources). The prepared tree is kept in
+# .cache/ and restored from the GitHub Actions cache.
+echo "== preparing kbuild tools (prepare0)"
+make -C "$HDRS" ARCH=arm64 -j"$(nproc)" prepare0 >/dev/null
+touch "$PREPARED_MARKER"
 
 echo "== extracted"
-du -sh "$CACHE/linux-headers-6.1.83"
+du -sh "$HDRS"
