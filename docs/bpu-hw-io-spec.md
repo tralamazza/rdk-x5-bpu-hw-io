@@ -266,6 +266,10 @@ busy/working result (nonzero is what the framework tests).
    Remaining framework boundaries: multi-process mixed traffic
    and all-priority-1 batches fail on the vendor module too; same-fd reset is
    separate.
+8. `enable` returns early on a `bpu_core_power_on` or `bpu_core_clk_on` error
+   (logged) instead of logging and continuing into init as the vendor object
+   does; a task-ring allocation failure after power-on also returns without a
+   power-off cleanup. The normal enable path matches the vendor sequence.
 
 Soak evidence: the measured numbers are inline in this document.
 
@@ -274,8 +278,12 @@ Soak evidence: the measured numbers are inline in this document.
 - Every register write that must stick uses the double-read safe write.
   Reading the window while the BPU power domain is off returns stale/zero
   data; the safe write is what caught that in the vendor object.
-- The abort path has a 100 ms bound. Never extend it without measuring: the
-  framework holds `hw_io_spin_lock` across `ops.disable`.
+- The abort path has a 100 ms bound. Never extend it without measuring:
+  `ops.reset` runs under `hw_io_spin_lock` with IRQs disabled (so it must not
+  sleep); `ops.disable` runs in process context under `core->mutex_lock` with
+  the core IRQ already disabled. On RDK X5 `CONFIG_DROBOT_LITE_MMU=y` makes
+  `ion_iommu_unmap_ion_phys()` a no-op; `ion_iommu_map_ion_phys()` (called by
+  enable, not reset) can sleep.
 - `read_fc` runs in hard IRQ context. No sleeps, no allocations.
 - `debugfs: /sys/kernel/debug/bpu_hw_io/regs` dumps the last-seen register
   window per core after the module has touched it.

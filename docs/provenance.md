@@ -1,7 +1,7 @@
 # Provenance
 
-This repository contains a clean-room GPL-2.0 implementation of the RDK X5
-BPU hardware-I/O layer. The following external inputs were used; none of the
+This repository contains an independently written GPL-2.0 implementation of
+the RDK X5 BPU hardware-I/O layer. The following external inputs were used; none of the
 proprietary binaries or debs are committed.
 
 ## Public GPL kernel sources (reference and ABI)

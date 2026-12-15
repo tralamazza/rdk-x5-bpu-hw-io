@@ -11,12 +11,13 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 CACHE=${CACHE:-$ROOT/.cache/stock}
-ARCHIVE=${ARCHIVE:-http://archive.d-robotics.cc/ubuntu-rdk-x5}
+ARCHIVE=${ARCHIVE:-https://archive.d-robotics.cc/ubuntu-rdk-x5}
 INDEX_URL=$ARCHIVE/dists/jammy/main/binary-arm64/Packages
 
 # pinned to the 2025-12-19 build set
+# name version md5 (the md5 is pinned here, not taken from the downloaded index)
 PINNED=(
-  "hobot-kernel-headers 3.0.3-20251219115258"
+  "hobot-kernel-headers 3.0.3-20251219115258 d5258fbb4e75bcc1a4243ba37ad55b66"
 )
 
 mkdir -p "$CACHE"
@@ -29,8 +30,8 @@ import sys
 index = sys.argv[1]
 want = {}
 for spec in sys.argv[2:]:
-    name, version = spec.split()
-    want[(name, version)] = True
+    name, version, md5 = spec.split()
+    want[(name, version)] = md5
 records = {}
 cur = {}
 with open(index, encoding="utf-8", errors="replace") as f:
@@ -53,12 +54,15 @@ if cur:
     if pkg and ver and (pkg, ver) in want:
         records[(pkg, ver)] = dict(cur)
 for spec in sys.argv[2:]:
-    name, version = spec.split()
+    name, version, md5 = spec.split()
     rec = records.get((name, version))
     if not rec:
         sys.exit("package not in index: %s %s" % (name, version))
+    if rec.get("MD5sum") != md5:
+        sys.exit("index MD5 mismatch for %s %s: index %s != pinned %s"
+                 % (name, version, rec.get("MD5sum"), md5))
     print("%s\t%s\t%s\t%s\t%s" % (name, version, rec["Filename"],
-                                  rec["MD5sum"], rec["Size"]))
+                                  md5, rec["Size"]))
 PY
 )
 

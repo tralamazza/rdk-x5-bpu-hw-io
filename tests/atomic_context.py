@@ -47,7 +47,8 @@ SLEEPER = re.compile(
     r"kvfree|vfree|vunmap|mutex_lock\w*|down_interruptible|down_killable|down|"
     r"msleep\w*|msleep_interruptible|usleep_range\w*|schedule_timeout\w*|"
     r"schedule|cond_resched\w*|wait_for_completion\w*|"
-    r"iommu_map|iommu_unmap|dma_alloc\w*|dma_map\w*)\s*\(")
+    r"iommu_map|iommu_unmap|ion_iommu_map\w*|ion_iommu_unmap\w*|"
+    r"dma_alloc\w*|dma_map\w*)\s*\(")
 
 
 def strip_comments(text):

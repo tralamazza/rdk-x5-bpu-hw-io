@@ -18,18 +18,21 @@
  * one.  Errors, for a file that is not the owner:
  *
  *   ATTACH   EBUSY     a session is already open (EINVAL: bad core index,
- *                      ENODEV: no core has been brought up yet)
+ *                      ENODEV: no core is currently enabled)
  *   DETACH   ENOTCONN  not this file's session
  *   SUBMIT   ENOTCONN  not this file's ring (ENODEV: no session at all)
  *   read     ENOTCONN  not this file's completions (ENODEV: no session)
  *   poll     POLLERR   no session, or not this file's session
  *
- * Closing the owner's descriptor ends the session.  tests/ring_owner.c asserts
- * all of the above on a board; scripts/board-gate.sh runs it as a gate.
+ * Closing the owner's descriptor ends the session; disabling the core also
+ * ends it.  tests/ring_owner.c asserts all of the above on a board while a
+ * BPU session is held open; scripts/install-module.sh runs it as a gate.
  *
  * BPU_LEAN_SUBMIT is a sleeping call: it stages the batch in a kernel buffer
  * (so the caller's buffer may be pageable and demand-in) before it takes the
- * ring lock, and answers EAGAIN when the ring has no room for the whole batch.
+ * ring lock, and answers EAGAIN when the ring has no room for the whole batch
+ * or when the completion queue does not have room for all its completions
+ * (call read() to drain completed records before submitting more).
  */
 #ifndef BPU_LEAN_ABI_H
 #define BPU_LEAN_ABI_H

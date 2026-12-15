@@ -48,7 +48,7 @@ there it just loads ours again. `docs/try-it-out.md` is the full recipe.
 ## Prove it works
 
 ```sh
-lsmod | grep bpu_hw_io_x5                  # ours loaded (122880 B)
+lsmod | grep bpu_hw_io_x5                  # ours loaded
 cat /sys/module/bpu_hw_io_x5/srcversion    # equals your build's
 dmesg | grep 'hw-io (open)'                # the module registered
 ls -l /dev/bpu_ring                        # the lean ring node
@@ -56,9 +56,9 @@ ls -l /dev/bpu_ring                        # the lean ring node
 
 `tests/ring_owner.c` checks the ring's session-ownership contract on the
 live device: build it on the board (`gcc -O2 -Isrc tests/ring_owner.c -o
-ring_owner`) and run it. Exit 2 just means no BPU session is live yet — run
-one inference first. The installer compiles and runs it as the `ring_owner`
-gate either way.
+ring_owner`) and run it while a BPU session is held open. Exit 2 just means
+no BPU session is live yet. The installer compiles and runs it as the
+`ring_owner` gate either way.
 
 ## When something is wrong
 
@@ -87,4 +87,4 @@ docs/     bpu-hw-io-spec.md, provenance.md, try-it-out.md
 `docs/bpu-hw-io-spec.md` is the recovered register-level protocol; its §4
 lists the seven documented deviations from the vendor object — read it
 before reporting a behaviour difference. `docs/provenance.md` records the
-clean-room inputs; licensing is GPL-2.0 (`LICENSE`, `NOTICE`).
+reference inputs; licensing is GPL-2.0 (`LICENSE`, `NOTICE`).

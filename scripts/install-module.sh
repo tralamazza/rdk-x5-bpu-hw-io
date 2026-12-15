@@ -231,7 +231,7 @@ ring_owner_gate() { # stage the gate, build it on the board, run it
 	rc=$?
 	case "$rc" in
 	0) gate ring_owner PASS "session-owner checks passed against the live ring" ;;
-	2) gate ring_owner SKIP "exit 2 = no live session to attach to: run one inference first, then the test" ;;
+	2) gate ring_owner SKIP "exit 2 = no live BPU session (hold the core open while running the test)" ;;
 	3) gate ring_owner SKIP "no gcc on the board: build tests/ring_owner.c yourself (gcc -O2 -Isrc)" ;;
 	*) gate ring_owner FAIL "ring_owner exit $rc: $(printf '%s\n' "$out" | tail -1)" ;;
 	esac

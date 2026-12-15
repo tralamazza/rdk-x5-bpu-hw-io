@@ -131,6 +131,7 @@ _Static_assert(offsetof(struct bpu_fc, hw_id) == 0x38, "bpu_fc.hw_id offset");
 _Static_assert(offsetof(struct bpu_fc, fc_data) == 0x40, "bpu_fc.fc_data offset");
 _Static_assert(offsetof(struct bpu_fc, index) == 0x60, "bpu_fc.index offset");
 _Static_assert(offsetof(struct bpu_fc, bind) == 0x64, "bpu_fc.bind offset");
+_Static_assert(offsetof(struct bpu_core, dev) == 0x10, "bpu_core.dev offset");
 
 static struct x5_core_state x5_cores[X5_MAX_CORES];
 static struct dentry *x5_debugfs;
@@ -254,6 +255,7 @@ static struct x5_lean {
 	bool attached;
 	struct file *owner;
 	u32 dropped;		/* completions lost to a full queue */
+	u32 outstanding;	/* submitted tasks whose completion is not read yet */
 	bpu_core_hw_inst_t *inst;
 	struct bpu_lean_completion comp[X5_LEAN_COMP_DEPTH];
 	u32 head;
@@ -266,10 +268,12 @@ static struct x5_lean {
 	.lock = __SPIN_LOCK_UNLOCKED(x5_lean.lock),
 };
 
-/* At most `cap` tasks can be outstanding on one ring and `cap` is clamped to
- * X5_TASK_CAPACITY, so the queue cannot fill while one session owns the ring;
- * the drop path below is a failsafe, not a policy. If that ever stops holding,
- * fail the build rather than lose a completion quietly. */
+/* The ring capacity bounds the tasks in flight, not the completions a session
+ * may leave unread: the core consumes entries and frees ring space as tasks
+ * finish, independently of read().  Submission therefore reserves a queue slot
+ * per task (`outstanding`), and the drop path below stays a failsafe rather
+ * than a policy.  The queue must still hold a full ring so a legal batch is
+ * always possible. */
 static_assert(X5_TASK_CAPACITY <= X5_LEAN_COMP_DEPTH,
 	      "the lean completion queue must hold a full ring of tasks");
 
@@ -309,6 +313,8 @@ static void x5_lean_complete(bpu_core_hw_inst_t *inst, u32 id, u32 status)
 		wake = true;
 	} else {
 		x5_lean.dropped++;
+		if (x5_lean.outstanding)
+			x5_lean.outstanding--;
 		full = true;
 	}
 	spin_unlock_irqrestore(&x5_lean.lock, fl);
@@ -329,6 +335,20 @@ static void x5_lean_detach(void) __must_hold(&x5_lean.lock)
 	WRITE_ONCE(x5_lean.attached, false);
 	WRITE_ONCE(x5_lean.owner, NULL);
 	wake_up_interruptible(&x5_lean.wq);
+}
+
+/* Core teardown: end the session and take the instance offline for ATTACH.
+ * Called with x5_ring_lock held; no path takes the locks in reverse order. */
+static void x5_lean_lock_detach(bpu_core_hw_inst_t *inst)
+{
+	unsigned long fl;
+
+	spin_lock_irqsave(&x5_lean.lock, fl);
+	if (x5_lean.attached)
+		x5_lean_detach();
+	if (READ_ONCE(x5_lean.inst) == inst)
+		WRITE_ONCE(x5_lean.inst, NULL);
+	spin_unlock_irqrestore(&x5_lean.lock, fl);
 }
 
 static inline struct device *x5_dev(const bpu_core_hw_inst_t *inst)
@@ -381,8 +401,6 @@ static int32_t x5_hw_init(bpu_core_hw_inst_t *inst, bool may_map)
 
 	if (inst->burst_len == 0)
 		inst->burst_len = 4;
-	if (!x5_lean.inst)
-		x5_lean.inst = inst;
 
 	st = x5_state_for(inst);
 
@@ -492,9 +510,18 @@ static int32_t x5_hw_enable(bpu_core_hw_inst_t *inst)
 		dev_err(core->dev, "bpu core hw init failed: %d\n", ret);
 	} else {
 		struct x5_core_state *st = x5_state_for(inst);
+		unsigned long fl;
 
-		if (st)
+		/* Rings are mapped and programmed: publish the core and allow
+		 * lean submissions again.  The lock pairs with disable and with
+		 * x5_lean_submit, which checks ring_off under the same lock. */
+		spin_lock_irqsave(&x5_ring_lock, fl);
+		if (st) {
 			st->powered = true;
+			st->ring_off = false;
+		}
+		WRITE_ONCE(x5_lean.inst, inst);
+		spin_unlock_irqrestore(&x5_ring_lock, fl);
 	}
 	return ret;
 }
@@ -537,6 +564,9 @@ static int32_t x5_hw_disable(bpu_core_hw_inst_t *inst)
 			st->powered = false;
 			st->ring_off = true;
 		}
+		/* The rings are about to be unmapped and freed: end any lean
+		 * session using them and stop advertising the core to ATTACH. */
+		x5_lean_lock_detach(inst);
 		x5_ring_unmap(inst, 0);
 		x5_ring_unmap(inst, 1);
 		spin_unlock_irqrestore(&x5_ring_lock, fl);
@@ -891,6 +921,10 @@ static int32_t x5_read_fc(const bpu_core_hw_inst_t *cinst, uint32_t *hw_id,
 	id = readl(inst->base + X5_REG_DONE_ID);
 	writel(0, inst->base + X5_REG_RUN_CTRL);
 
+	sem = (struct semaphore *)inst->reserved[3];
+	if (sem && (status & 0x2))
+		up(sem);
+
 	if (x5_lean_active(inst)) {
 		if (status & 0x4) {
 			dev_err(x5_dev(inst),
@@ -899,13 +933,13 @@ static int32_t x5_read_fc(const bpu_core_hw_inst_t *cinst, uint32_t *hw_id,
 			/* Kick the core out of the error latch. */
 			x5_safe_reg_write(inst, X5_REG_KICK, 1);
 		}
-		x5_lean_complete(inst, id, status);
+		/* Like the framework path, an event with no completed id is
+		 * not a completion: DMA-clear/spurious events must not wake a
+		 * reader with a zero-id record. */
+		if (id)
+			x5_lean_complete(inst, id, status);
 		return 0;
 	}
-
-	sem = (struct semaphore *)inst->reserved[3];
-	if (sem && (status & 0x2))
-		up(sem);
 
 	x5_ev(st, X5_EV_READ, id, status, inst->hw_prio_en,
 	      0, 0, 0, 0, 0, 0, 0);
@@ -1074,6 +1108,23 @@ static int x5_lean_submit(struct file *f, unsigned long arg)
 		ret = -EAGAIN;
 		goto out;
 	}
+	{
+		unsigned long lfl;
+
+		/* Reserve one completion slot per task.  The hardware frees
+		 * ring entries as tasks finish even if the owner never reads
+		 * completions, so ring free space alone does not bound the
+		 * queue; outstanding counts every submitted task until its
+		 * completion is read (or dropped by the failsafe). */
+		spin_lock_irqsave(&x5_lean.lock, lfl);
+		if (x5_lean.outstanding + s.ntask > X5_LEAN_COMP_DEPTH) {
+			spin_unlock_irqrestore(&x5_lean.lock, lfl);
+			ret = -EAGAIN;
+			goto out;
+		}
+		x5_lean.outstanding += s.ntask;
+		spin_unlock_irqrestore(&x5_lean.lock, lfl);
+	}
 
 	x5_ring_copy(inst->task_base[1], tmp, start, s.ntask);
 
@@ -1099,14 +1150,21 @@ static ssize_t x5_lean_fops_read(struct file *f, char __user *buf,
 	u32 n = 0, i, avail;
 	unsigned long fl;
 
-	if (!data_race(READ_ONCE(x5_lean.attached)))
-		return -ENODEV;
-	if (!x5_lean_owner(f))
-		return -ENOTCONN;	/* another file's completions are not ours */
 	if (count < sizeof(tmp[0]))
 		return -EINVAL;
 	for (;;) {
 		spin_lock_irqsave(&x5_lean.lock, fl);
+		if (!x5_lean.attached) {
+			spin_unlock_irqrestore(&x5_lean.lock, fl);
+			return -ENODEV;
+		}
+		/* Re-check ownership under the lock: a detach followed by a new
+		 * ATTACH can happen between wake-up and the drain, and a stale
+		 * reader must not consume the new session's completions. */
+		if (x5_lean.owner != f) {
+			spin_unlock_irqrestore(&x5_lean.lock, fl);
+			return -ENOTCONN;
+		}
 		avail = x5_lean.head - x5_lean.tail;
 		if (avail) {
 			n = min_t(u32, avail,
@@ -1116,22 +1174,27 @@ static ssize_t x5_lean_fops_read(struct file *f, char __user *buf,
 				tmp[i] = x5_lean.comp[(x5_lean.tail + i) %
 						      X5_LEAN_COMP_DEPTH];
 			x5_lean.tail += n;
+			if (x5_lean.outstanding >= n)
+				x5_lean.outstanding -= n;
+			else
+				x5_lean.outstanding = 0;
 			spin_unlock_irqrestore(&x5_lean.lock, fl);
 			break;
 		}
 		spin_unlock_irqrestore(&x5_lean.lock, fl);
 		if (f->f_flags & O_NONBLOCK)
 			return -EAGAIN;
-		/* The wait condition runs outside the lock: head and tail move in
-		 * hard-irq context, and this only has to be re-evaluated after each
-		 * wake - the drain loop under x5_lean.lock is the real check. */
+		/* The wait condition runs outside the lock: head, tail and owner
+		 * move in hard-irq/other-process context, and this only has to be
+		 * re-evaluated after each wake - the drain loop under
+		 * x5_lean.lock is the real check and also rejects a session that
+		 * was replaced while we slept. */
 		if (wait_event_interruptible(x5_lean.wq,
 					     data_race(READ_ONCE(x5_lean.head)) !=
 					       data_race(READ_ONCE(x5_lean.tail)) ||
-					     !data_race(READ_ONCE(x5_lean.attached))))
+					     !data_race(READ_ONCE(x5_lean.attached)) ||
+					     data_race(READ_ONCE(x5_lean.owner)) != f))
 			return -ERESTARTSYS;
-		if (!data_race(READ_ONCE(x5_lean.attached)))
-			return -ENODEV;
 	}
 	if (copy_to_user(buf, tmp, (size_t)n * sizeof(tmp[0])))
 		return -EFAULT;
@@ -1146,9 +1209,9 @@ static __poll_t x5_lean_fops_poll(struct file *f, poll_table *pt)
 	 * are read without the lock, and a poll result is advisory: the reader
 	 * still takes the lock to drain. READ_ONCE keeps the two loads from being
 	 * merged or hoisted out of the check, data_race marks them as intended. */
+	poll_wait(f, &x5_lean.wq, pt);
 	if (!data_race(READ_ONCE(x5_lean.attached)) || !x5_lean_owner(f))
 		return EPOLLERR;
-	poll_wait(f, &x5_lean.wq, pt);
 	if (data_race(READ_ONCE(x5_lean.head)) !=
 	    data_race(READ_ONCE(x5_lean.tail)))
 		r |= EPOLLIN | EPOLLRDNORM;
@@ -1179,6 +1242,7 @@ static long x5_lean_fops_ioctl(struct file *f, unsigned int cmd,
 		x5_lean.head = 0;
 		x5_lean.tail = 0;
 		x5_lean.dropped = 0;
+		x5_lean.outstanding = 0;
 		x5_lean.owner = f;
 		WRITE_ONCE(x5_lean.attached, true);
 		spin_unlock_irqrestore(&x5_lean.lock, fl);
@@ -1319,34 +1383,48 @@ DEFINE_SHOW_ATTRIBUTE(x5_debugfs);
 
 static int x5_events_show(struct seq_file *s, void *unused)
 {
+	struct x5_event *snap;
 	int i;
 
+	/* Snapshot the ring under ev_lock and print outside it: holding the
+	 * lock across seq_printf stalls IRQ context for a long time, and the
+	 * ring can be freed (x5_trace off) before the lock is taken. */
+	snap = kvzalloc((size_t)X5_EV_DEPTH * sizeof(*snap), GFP_KERNEL);
+	if (!snap)
+		return -ENOMEM;
 	for (i = 0; i < X5_MAX_CORES; i++) {
 		struct x5_core_state *st = &x5_cores[i];
 		unsigned long fl;
-		u32 n, j;
+		u32 n, j, count;
 
 		if (!st->base)
 			continue;
-		if (!READ_ONCE(st->events)) {
+		spin_lock_irqsave(&st->ev_lock, fl);
+		if (!st->events) {
+			spin_unlock_irqrestore(&st->ev_lock, fl);
 			seq_printf(s, "core %d tracing off\n", i);
 			continue;
 		}
-		spin_lock_irqsave(&st->ev_lock, fl);
 		n = min(st->ev_count, (u32)X5_EV_DEPTH);
-		seq_printf(s, "core %d events %u\n", i, st->ev_count);
+		count = st->ev_count;
 		for (j = 0; j < n; j++) {
 			u32 idx = (st->ev_head + X5_EV_DEPTH - n + j) %
 				  X5_EV_DEPTH;
-			struct x5_event *ev = &st->events[idx];
+
+			snap[j] = st->events[idx];
+		}
+		spin_unlock_irqrestore(&st->ev_lock, fl);
+		seq_printf(s, "core %d events %u\n", i, count);
+		for (j = 0; j < n; j++) {
+			const struct x5_event *ev = &snap[j];
 
 			seq_printf(s, "%llu %u id=%x st=%x v=%x,%x,%x,%x,%x,%x,%x,%x\n",
 				   ev->ts, ev->type, ev->id, ev->status,
 				   ev->v[0], ev->v[1], ev->v[2], ev->v[3],
 				   ev->v[4], ev->v[5], ev->v[6], ev->v[7]);
 		}
-		spin_unlock_irqrestore(&st->ev_lock, fl);
 	}
+	kvfree(snap);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(x5_events);
@@ -1403,6 +1481,8 @@ static int __init bpu_hw_io_x5_init(void)
 				    &x5_events_fops);
 	}
 
+	init_waitqueue_head(&x5_lean.wq);
+	x5_lean.misc.fops = &x5_lean_fops;
 	pr_info("RDK X5 BPU hw-io (open) registering, version 0x%08x\n",
 		x5_hw_io.version);
 	ret = bpu_hw_io_register(&x5_hw_io);
@@ -1410,10 +1490,10 @@ static int __init bpu_hw_io_x5_init(void)
 		pr_err("BPU Core driver register HW IO failed\n");
 		debugfs_remove_recursive(x5_debugfs);
 		x5_debugfs = NULL;
+		x5_events_off();
+		x5_events_ready = false;
 		return ret;
 	}
-	init_waitqueue_head(&x5_lean.wq);
-	x5_lean.misc.fops = &x5_lean_fops;
 	ret = misc_register(&x5_lean.misc);
 	if (ret) {
 		pr_err("BPU lean ring device register failed: %d\n", ret);

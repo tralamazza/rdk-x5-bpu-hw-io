@@ -16,8 +16,9 @@
  * arrived and its reader waited forever. This asserts the contract the other
  * way round, one check per hole.
  *
- * BPU_LEAN_ATTACH needs an initialised core, so run one inference first; the
- * test exits 2 (skip) when there is nothing to attach to.
+ * BPU_LEAN_ATTACH needs an enabled core, so keep a BPU session open (a process
+ * holding /dev/bpu_core0 or /dev/bpu, or a running inference) while this test
+ * runs; it exits 2 (skip) when there is nothing to attach to.
  *
  *   gcc -O2 -Isrc tests/ring_owner.c -o ring_owner && ./ring_owner
  *
@@ -55,8 +56,10 @@ static int attach_session(int *err)
 	if (fd < 0)
 		return -1;
 	for (idx = 0; idx < 4; idx++) {
-		if (ioctl(fd, BPU_LEAN_ATTACH, &idx) == 0)
+		if (ioctl(fd, BPU_LEAN_ATTACH, &idx) == 0) {
+			*err = 0;
 			return fd;
+		}
 		*err = errno;
 		if (errno == EBUSY)
 			break;
@@ -78,7 +81,7 @@ int main(void)
 		return 2;
 	}
 	if (err == ENODEV) {
-		printf("SKIP no core is initialised: run one inference first\n");
+		printf("SKIP no core is enabled: hold a BPU session open while running this test\n");
 		close(a);
 		return 2;
 	}

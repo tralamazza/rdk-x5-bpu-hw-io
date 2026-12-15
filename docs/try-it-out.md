@@ -41,14 +41,14 @@ Then `--verify` is the same questions, asked read-only.
 ## 3. Prove it works
 
 ```sh
-lsmod | grep bpu_hw_io_x5                  # ours is loaded (122880 B)
+lsmod | grep bpu_hw_io_x5                  # ours is loaded
 cat /sys/module/bpu_hw_io_x5/srcversion    # equals your build's
 dmesg | grep 'hw-io (open)'                # the module announces itself
 ls -l /dev/bpu_ring                        # the lean ring node
 ```
 
-The behavioural gate (needs one live BPU session - run any inference first,
-or it exits 2 = skip):
+The behavioural gate (needs one live BPU session - a process holding the BPU
+core open while the test runs - or it exits 2 = skip):
 
 ```sh
 gcc -O2 -Isrc tests/ring_owner.c -o ring_owner && ./ring_owner
