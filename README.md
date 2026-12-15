@@ -86,6 +86,6 @@ docs/     bpu-hw-io-spec.md, provenance.md, try-it-out.md
 ```
 
 `docs/bpu-hw-io-spec.md` is the recovered register-level protocol; its §4
-lists the seven documented deviations from the vendor object — read it
+lists the eight documented deviations from the vendor object — read it
 before reporting a behaviour difference. `docs/provenance.md` records the
 reference inputs; licensing is GPL-2.0 (`LICENSE`, `NOTICE`).

@@ -219,21 +219,28 @@ completion"; the framework then only kicks its priority scheduler.
 
 ### cmd(inst, kind)
 
-Reads 0x84, 0x94, 0xb4, and 0xa8, and keeps per-core progress snapshots with
-a 1 s staleness window:
+The vendor object reads ring consumer 0x84/0x94, heartbeat 0xb4 and activity
+0xa8 (plus unused reads of 0x88/0x98), and keeps per-core progress snapshots
+with a 1 s staleness window (`last_update_point`):
 
-| kind | result |
+| kind | vendor result |
 |---|---|
-| BUSY_STATE (0) | busy indicator |
-| WORK_STATE (1) | working indicator |
-| UPDATE_STATE (2) | progress/busy indicator, `changed` or `active`: deliberately 1 while work is in flight so the framework's enable wait sees it; refreshes the snapshot |
+| BUSY_STATE (0) | activity value (0xa8) |
+| WORK_STATE (1) | `consumer0 + 1` while progress is observed; when stale and idle, compares `(now - last_done_time) / 1000` with `estimated_pending_task * 6` and returns 1 if elapsed is below that bound (else 0) |
+| UPDATE_STATE (2) | 0 |
 | TYPE_STATE (3) | 4 verbatim (`CORE_TYPE_ANY`) |
 | TERMINATE_RUN (4) | write 1 to 0x2c, 0 |
 
-The vendor returns `consumer + 1` while progress is observed, and falls back
-to `estimated_pending_task × 6` versus time-since-last-done to decide whether
-an apparently idle-but-busy core is hung. The open module returns a boolean
-busy/working result (nonzero is what the framework tests).
+The open module reads only 0x84, 0x94, 0xb4 and 0xa8 and compares them with
+the previous call; it has no 1 s staleness window:
+
+| kind | open module result |
+|---|---|
+| BUSY_STATE (0) | `(changed || active) ? 1 : 0` |
+| WORK_STATE (1) | 1 (idle core is healthy; returning 0 made the framework health timer reset an idle core ~1.5 s after the first idle moment) |
+| UPDATE_STATE (2) | `(changed || active) ? 1 : 0` (deliberately 1 while work is in flight so the framework's enable wait sees it) |
+| TYPE_STATE (3) | 4 verbatim (`CORE_TYPE_ANY`) |
+| TERMINATE_RUN (4) | write 1 to 0x2c, 0 |
 
 ## 4. Deviations of the open implementation
 
@@ -246,40 +253,49 @@ busy/working result (nonzero is what the framework tests).
    enable registers, the driver lazily reprograms them on the next submission
    (see §3 reset). In-flight tasks of other users are dropped by the reset;
    later submissions work without close/reopen.
-3. `task_buf_limit` clamps free space to
-   `limit - pending`; the vendor has additional bind/slice special cases
-   (including a `0x7fff` sentinel written into the last used entry) that are
-   not reproduced.
-4. The vendor's per-core/per-priority hardware-id bookkeeping (used to
-   detect lost completions when the FIFO overflows) is omitted; the module
-   reports exactly what the hardware latches.
-5. The vendor calls the framework's `extra_ops->init/reset` callbacks; the
-   open module does not, because no in-tree user registers them on X5.
-6. `WORK_STATE` reports an idle core as healthy (1); returning 0 made the
-   framework health timer treat an idle core as hung and reset it ~1.5 s after
-   the first idle moment. `BUSY_STATE` keeps the activity/progress boolean;
-   the vendor returns `consumer + 1`, also nonzero when idle.
-7. Priority 1: the ring selection matches the vendor; the pending-hw_id FIFO
-   attributes error completions and syncs normal completions, and the
-   cross-priority `task_id_record[2][2]`/`task_id_nb_record[2][2]` read path
-   handles `hw_prio_en=1` with the book state cleared on every enable/reset.
-   The final no-debug live and pre-init hw_prio_en=1 5-round mixed soaks pass
-   256/256; the earlier no-debug k=3 timeouts were userspace bpu_wait
-   discarding out-of-order completions (now stashed in the control plane), not
-   the hw-io. The early lost-id push must not use the vendor's `active==0`
-   branch (it races a queued task completing microseconds later); the idle
-   `WORK_STATE` health check must return 1 (item 6). The low-overhead
-   `x5_trace` event ring (debugfs `events`) records WRITE/READ/HW1/LOST/ERROR
-   without printk; the rings are allocated while the `x5_trace` parameter is on
-   and freed when it goes off, so the module does not carry them at load.
-   Remaining framework boundaries: multi-process mixed traffic
-   and all-priority-1 batches fail on the vendor module too.
+3. `task_buf_limit` on the normal path (`fc->bind == 0`) clamps free space to
+   `limit - pending`. The vendor's `fc->bind != 0` and hardware-priority paths
+   branch differently: with `bind` set the limit clamp is bypassed and
+   `0x7fff` is written into word 2 of the last used slice when that word is
+   zero (disassembly: `bpu_core_hw_write_task` around 0x7f8-0x810 and
+   0x8dc-0x8f0). The open module ignores `fc->bind` and always applies the
+   simple clamp; the `0x7fff` sentinel writes are not reproduced.
+4. Hardware-id/completion bookkeeping is not omitted. For `hw_prio_en=1` the
+   module mirrors the vendor `task_id_record[2][2]` / `task_id_nb_record[2][2]`
+   update and read logic in `x5_hw1_book()` (including the lost-id push via
+   `bpu_core_push_done_id()`). For `hw_prio_en=0` it adds its own per-priority
+   pending-id FIFO (`book_ids`, 1024 entries per priority) to attribute
+   id-less error completions and retire normal completions; the vendor read
+   path only uses its record/nb logic in the `hw_prio_en` branch, so this is
+   an extra mechanism in the open module, not an omitted vendor feature.
+5. The vendor object invokes the optional `struct bpu_extra_ops` callbacks
+   reached through `core->host->extra_ops`: `init` and `post_init` during
+   init, `deinit` during disable/reset, and `report` on the error path. The
+   upstream framework also calls `extra_ops->report` from `bpu_sched.c`. The
+   open module calls none of them. No module in the stock RDK X5
+   `/lib/modules` tree other than `bpu_framework` references
+   `bpu_extra_ops_register`, so this only matters if an out-of-tree module
+   registers `extra_ops`.
+6. `cmd` return values differ (see §3): the vendor returns activity for
+   BUSY_STATE, `consumer0 + 1` or the pending-estimate health result for
+   WORK_STATE, and 0 for UPDATE_STATE; the open module returns
+   `changed || active` for BUSY_STATE and UPDATE_STATE and always 1 for
+   WORK_STATE.
+7. Priority handling: ring selection matches the vendor (`hw_prio_en=0` maps
+   every priority to ring 0; `hw_prio_en=1` maps priority 0 to ring 1 and
+   priority 1 to ring 0). The vendor updates `task_id_record` /
+   `task_id_nb_record` on write and uses them in the `hw_prio_en=1` read path,
+   which `x5_hw1_book()` mirrors. The early lost-id push uses the epoch
+   condition instead of the vendor `active==0` branch because that branch
+   races a queued task completing microseconds later. Book state is cleared on
+   enable and again when the framework reset fallback's lazy register restore
+   runs.
 8. `enable` returns early on a `bpu_core_power_on` or `bpu_core_clk_on` error
-   (logged) instead of logging and continuing into init as the vendor object
-   does; a task-ring allocation failure after power-on also returns without a
-   power-off cleanup. The normal enable path matches the vendor sequence.
-
-Soak evidence: the measured numbers are inline in this document.
+   (logged); the vendor logs those errors and still continues into init,
+   returning init's result. A `bpu_core_clk_off` error is logged and continued
+   in both; a task-ring allocation failure returns `-ENOMEM` after power-on in
+   both (without power-off cleanup in either). The normal enable path matches
+   the vendor sequence.
 
 ## 5. Safety notes
 

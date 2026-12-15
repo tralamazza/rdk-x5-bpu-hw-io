@@ -25,12 +25,9 @@ struct x5_event {
 struct x5_core_state {
 	bpu_core_hw_inst_t *inst;
 	void __iomem *base;
-	u64 last_update_ns;
 	u32 last_cons0;
 	u32 last_cons1;
 	u32 last_heartbeat;
-	u32 last_prod[2];
-	u32 last_hw_id[2];
 	bool powered;
 	/* The rings are being torn down: submissions must not touch them. */
 	bool ring_off;

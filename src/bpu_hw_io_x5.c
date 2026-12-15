@@ -1287,7 +1287,6 @@ static bool x5_progress(struct x5_core_state *st, u32 a, u32 c, u32 e)
 	st->last_cons0 = a;
 	st->last_cons1 = c;
 	st->last_heartbeat = e;
-	st->last_update_ns = bpu_get_time_point();
 	return changed;
 }
 
@@ -1318,9 +1317,10 @@ static int32_t x5_cmd(const bpu_core_hw_inst_t *cinst, uint32_t cmd)
 	case WORK_STATE:
 		/*
 		 * Framework health check: 0 means dead/hung, not idle.
-		 * An idle core is working; the vendor returns consumer + 1
-		 * (always nonzero).  Returning 0 here makes the scheduler
-		 * reset the core ~1.5 s after the first idle moment.
+		 * The vendor returns consumer0 + 1 while progress is observed
+		 * and a pending-time estimate when stale; an idle core is
+		 * healthy.  Returning 0 here makes the scheduler reset the
+		 * core ~1.5 s after the first idle moment.
 		 */
 		return 1;
 	case UPDATE_STATE:
@@ -1514,4 +1514,4 @@ module_exit(bpu_hw_io_x5_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("RDK X5 BPU hardware I/O (open, replaces bpu_hw_io_x5.o_shipped)");
 MODULE_AUTHOR("RDK X5 open BPU project");
-MODULE_VERSION("0.1.2");
+MODULE_VERSION("0.1.3");
