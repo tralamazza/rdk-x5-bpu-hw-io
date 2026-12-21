@@ -1459,9 +1459,12 @@ static int x5_debugfs_show(struct seq_file *s, void *unused)
 			seq_printf(s, "  0x%03x: 0x%08x\n", off,
 				   readl(base + off));
 	}
-	seq_printf(s, "lean: attached=%d dropped=%u\n",
+	seq_printf(s, "lean: attached=%d dropped=%u outstanding=%u head=%u tail=%u\n",
 		   data_race(READ_ONCE(x5_lean.attached)),
-		   data_race(READ_ONCE(x5_lean.dropped)));
+		   data_race(READ_ONCE(x5_lean.dropped)),
+		   data_race(READ_ONCE(x5_lean.outstanding)),
+		   data_race(READ_ONCE(x5_lean.head)),
+		   data_race(READ_ONCE(x5_lean.tail)));
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(x5_debugfs);
