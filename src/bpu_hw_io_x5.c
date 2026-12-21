@@ -1192,19 +1192,28 @@ static int x5_lean_submit(struct file *f, unsigned long arg)
 	}
 	{
 		unsigned long lfl;
+		u32 i, nsig = 0;
 
-		/* Reserve one completion slot per task.  The hardware frees
-		 * ring entries as tasks finish even if the owner never reads
-		 * completions, so ring free space alone does not bound the
-		 * queue; outstanding counts every submitted task until its
-		 * completion is read (or dropped by the failsafe). */
+		/* Reserve one completion slot per task the hardware will
+		 * signal: the device completes a task only when its word 2
+		 * (the hardware id) is non-zero, and the patch above gives
+		 * the last slice the session's id, so a batch of ntask
+		 * slices typically signals one completion, not ntask.
+		 * The hardware frees ring entries as tasks finish even if
+		 * the owner never reads completions, so ring free space
+		 * alone does not bound the queue; outstanding counts every
+		 * signaled task until its completion is read (or dropped by
+		 * the failsafe). */
+		for (i = 0; i < s.ntask; i++)
+			if (((const u32 *)tmp)[i * (X5_TASK_SIZE / sizeof(u32)) + 2])
+				nsig++;
 		spin_lock_irqsave(&x5_lean.lock, lfl);
-		if (x5_lean.outstanding + s.ntask > X5_LEAN_COMP_DEPTH) {
+		if (x5_lean.outstanding + nsig > X5_LEAN_COMP_DEPTH) {
 			spin_unlock_irqrestore(&x5_lean.lock, lfl);
 			ret = -EAGAIN;
 			goto out;
 		}
-		x5_lean.outstanding += s.ntask;
+		x5_lean.outstanding += nsig;
 		spin_unlock_irqrestore(&x5_lean.lock, lfl);
 	}
 
