@@ -4,8 +4,8 @@
  *
  * The lean ring carries one session and its completion queue cannot tell two
  * clients apart, so the kernel has to know which struct file owns it. Before
- * the module tracked an owner, any file that could open the node (mode 664:
- * group misc, world read/write) could
+ * the module tracked an owner, any file that could open the node (mode 0664,
+ * world read/write) could
  *
  *   - end someone else's session by closing its own descriptor,
  *   - end it outright with BPU_LEAN_DETACH,
@@ -61,7 +61,7 @@ static int attach_session(int *err)
 			return fd;
 		}
 		*err = errno;
-		if (errno == EBUSY)
+		if (errno != EINVAL)
 			break;
 	}
 	return fd;
@@ -91,9 +91,10 @@ int main(void)
 		return 2;
 	}
 	if (err) {
-		printf("SKIP attach failed: %s\n", strerror(err));
+		check("attach session", 0, strerror(err));
+		printf("RING-OWNER FAIL: %d check(s) failed\n", fails);
 		close(a);
-		return 2;
+		return 1;
 	}
 
 	b = open(NODE, O_RDWR | O_NONBLOCK);

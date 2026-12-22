@@ -18,6 +18,7 @@ cd "$ROOT"
 ./scripts/build-module.sh
 ./scripts/check-sparse.sh
 python3 tests/atomic_context.py
+python3 tests/test_atomic_context.py
 
 mkdir -p build
 gcc -O2 -Wall -Isrc tests/ring_owner.c -o build/ring-owner

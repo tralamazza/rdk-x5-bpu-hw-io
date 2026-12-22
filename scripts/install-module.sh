@@ -39,8 +39,9 @@
 #   --smoke-cmd  opt-in: run CMD as root on the board after the reload
 set -uo pipefail
 
-ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-cd "$ROOT"
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd) || exit 1
+[ -n "$ROOT" ] || exit 1
+cd "$ROOT" || exit 1
 
 BOARD=${BOARD:-}
 MOD=$ROOT/build/module/bpu_hw_io_x5.ko

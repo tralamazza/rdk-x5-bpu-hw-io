@@ -266,7 +266,7 @@ struct x5_core_state *x5_state_for(bpu_core_hw_inst_t *inst)
  * One ring, one session, and the completion queue cannot tell two clients apart,
  * so exactly one struct file owns the attach state: only that file may detach,
  * read the completions or submit into the ring. Without an owner any open()
- * plus close() of the node (it is world-writable: mode 664, group misc) cleared
+ * plus close() of the node (it is world-writable: mode 0664) cleared
  * `attached`, and the session that was really running stopped receiving
  * completions and waited for one forever - the node gave its own holder no
  * error to notice by. `owner` is set and cleared under x5_lean.lock.
@@ -279,6 +279,7 @@ static struct x5_lean {
 	struct file *owner;
 	u32 dropped;		/* completions lost to a full queue */
 	u32 outstanding;	/* submitted tasks whose completion is not read yet */
+	u32 generation;		/* bumped on attach/detach to reject stale I/O */
 	bpu_core_hw_inst_t *inst;
 	struct bpu_lean_completion comp[X5_LEAN_COMP_DEPTH];
 	u32 head;
@@ -287,6 +288,7 @@ static struct x5_lean {
 	.misc = {
 		.minor = MISC_DYNAMIC_MINOR,
 		.name = "bpu_ring",
+		.mode = 0664,
 	},
 	.lock = __SPIN_LOCK_UNLOCKED(x5_lean.lock),
 };
@@ -300,34 +302,74 @@ static struct x5_lean {
 static_assert(X5_TASK_CAPACITY <= X5_LEAN_COMP_DEPTH,
 	      "the lean completion queue must hold a full ring of tasks");
 
-/*
- * Both are the lockless fast test, called from the completion IRQ and from file
- * operations that answer before taking x5_lean.lock. attached/owner/inst are
- * written under the lock (inst once, at hw init); reading them without it is
- * deliberate - everything decided here is re-checked under the lock or is only an
- * advisory refusal - and data_race(READ_ONCE()) says exactly that: one coherent
- * load, an acknowledged race.
- */
-static bool x5_lean_active(bpu_core_hw_inst_t *inst)
-{
-	return data_race(READ_ONCE(x5_lean.attached)) &&
-	       data_race(READ_ONCE(x5_lean.inst)) == inst;
-}
-
 static bool x5_lean_owner(const struct file *f)
 {
 	return data_race(READ_ONCE(x5_lean.owner)) == f;
 }
 
-static void x5_lean_complete(bpu_core_hw_inst_t *inst, u32 id, u32 status)
+/* Caller holds x5_lean.lock. Generation 0 is reserved for "no session". */
+static void x5_lean_next_generation(void) __must_hold(&x5_lean.lock)
+{
+	x5_lean.generation++;
+	if (!x5_lean.generation)
+		x5_lean.generation = 1;
+}
+
+/*
+ * Snapshot the active session generation for `inst`, or 0 when there is no
+ * lean session on that core. Taking x5_lean.lock makes the active/inst test and
+ * the generation one coherent snapshot, so a completion cannot cross a detach
+ * and re-attach.
+ */
+static u32 x5_lean_session_gen(bpu_core_hw_inst_t *inst)
+{
+	unsigned long fl;
+	u32 gen = 0;
+
+	spin_lock_irqsave(&x5_lean.lock, fl);
+	if (READ_ONCE(x5_lean.attached) && READ_ONCE(x5_lean.inst) == inst)
+		gen = x5_lean.generation;
+	spin_unlock_irqrestore(&x5_lean.lock, fl);
+	return gen;
+}
+
+/* Return the current session for this file, or an errno if it has gone away or
+ * another file owns it. Called before the sleeping user copy in submit().
+ */
+static int x5_lean_session_get(struct file *f, bpu_core_hw_inst_t **inst,
+			       u32 *gen)
+{
+	unsigned long fl;
+	int ret = 0;
+
+	spin_lock_irqsave(&x5_lean.lock, fl);
+	if (!READ_ONCE(x5_lean.attached) || !READ_ONCE(x5_lean.inst)) {
+		ret = -ENODEV;
+	} else if (READ_ONCE(x5_lean.owner) != f) {
+		ret = -ENOTCONN;
+	} else {
+		*inst = READ_ONCE(x5_lean.inst);
+		*gen = x5_lean.generation;
+	}
+	spin_unlock_irqrestore(&x5_lean.lock, fl);
+	return ret;
+}
+
+static void x5_lean_complete(bpu_core_hw_inst_t *inst, u32 gen, u32 id,
+			     u32 status)
 {
 	struct bpu_lean_completion *slot;
 	unsigned long fl;
 	bool wake = false, full = false;
 
-	if (!x5_lean_active(inst))
-		return;
 	spin_lock_irqsave(&x5_lean.lock, fl);
+	/* Re-check under the lock, including the generation: detach/re-attach
+	 * may have happened between read_fc's snapshot and this queue update. */
+	if (!READ_ONCE(x5_lean.attached) || READ_ONCE(x5_lean.inst) != inst ||
+	    x5_lean.generation != gen) {
+		spin_unlock_irqrestore(&x5_lean.lock, fl);
+		return;
+	}
 	if ((x5_lean.head - x5_lean.tail) < X5_LEAN_COMP_DEPTH) {
 		slot = &x5_lean.comp[x5_lean.head % X5_LEAN_COMP_DEPTH];
 		slot->id = id;
@@ -357,6 +399,7 @@ static void x5_lean_detach(void) __must_hold(&x5_lean.lock)
 {
 	WRITE_ONCE(x5_lean.attached, false);
 	WRITE_ONCE(x5_lean.owner, NULL);
+	x5_lean_next_generation();
 	wake_up_interruptible(&x5_lean.wq);
 }
 
@@ -455,23 +498,34 @@ static int32_t x5_read_fc(const bpu_core_hw_inst_t *cinst, uint32_t *hw_id,
  * framework's reset fallback, whose reset_control_assert/deassert runs after
  * enable and therefore clears the registers programmed there.
  */
-static void x5_hw_program_regs(bpu_core_hw_inst_t *inst)
+static int32_t x5_hw_program_regs(bpu_core_hw_inst_t *inst)
 {
 	struct device *dev = x5_dev(inst);
 	void __iomem *base = inst->base;
 	struct x5_core_state *st;
 	u32 val;
+	int32_t ret;
 
 	if (inst->burst_len == 0)
 		inst->burst_len = 4;
 
 	st = x5_state_for(inst);
 
-	x5_safe_reg_write(inst, X5_REG_TASK_CTRL, 0);
-	x5_safe_reg_write(inst, X5_REG_RUN_CTRL, 0);
-	x5_safe_reg_write(inst, X5_REG_CTRL_50, 1);
-	x5_safe_reg_write(inst, X5_REG_CTRL_54, 0);
-	x5_safe_reg_write(inst, X5_REG_CTRL_58, 0);
+	ret = x5_safe_reg_write(inst, X5_REG_TASK_CTRL, 0);
+	if (ret)
+		return ret;
+	ret = x5_safe_reg_write(inst, X5_REG_RUN_CTRL, 0);
+	if (ret)
+		return ret;
+	ret = x5_safe_reg_write(inst, X5_REG_CTRL_50, 1);
+	if (ret)
+		return ret;
+	ret = x5_safe_reg_write(inst, X5_REG_CTRL_54, 0);
+	if (ret)
+		return ret;
+	ret = x5_safe_reg_write(inst, X5_REG_CTRL_58, 0);
+	if (ret)
+		return ret;
 
 	writel(0, base + X5_REG_RUN_CTRL);
 
@@ -508,6 +562,7 @@ static void x5_hw_program_regs(bpu_core_hw_inst_t *inst)
 		st->nb[0] = st->nb[1] = 0;
 		spin_unlock_irqrestore(&st->book_lock, fl);
 	}
+	return 0;
 }
 
 /*
@@ -551,7 +606,11 @@ static int32_t x5_hw_init(bpu_core_hw_inst_t *inst)
 		}
 	}
 
-	x5_hw_program_regs(inst);
+	ret = x5_hw_program_regs(inst);
+	if (ret < 0) {
+		dev_err(dev, "bpu core program regs failed: %d\n", ret);
+		return ret;
+	}
 
 	if (ops && ops->post_init) {
 		u32 dummy_id = 0, dummy_err = 0;
@@ -605,7 +664,7 @@ static int32_t x5_hw_enable(bpu_core_hw_inst_t *inst)
 		dev_err(core->dev, "bpu core hw init failed: %d\n", ret);
 	} else {
 		struct x5_core_state *st = x5_state_for(inst);
-		unsigned long fl;
+		unsigned long fl, lfl;
 
 		/* Rings are mapped and programmed: publish the core and allow
 		 * lean submissions again.  The lock pairs with disable and with
@@ -615,7 +674,9 @@ static int32_t x5_hw_enable(bpu_core_hw_inst_t *inst)
 			WRITE_ONCE(st->powered, true);
 			WRITE_ONCE(st->ring_off, false);
 		}
+		spin_lock_irqsave(&x5_lean.lock, lfl);
 		WRITE_ONCE(x5_lean.inst, inst);
+		spin_unlock_irqrestore(&x5_lean.lock, lfl);
 		spin_unlock_irqrestore(&x5_ring_lock, fl);
 	}
 	return ret;
@@ -718,11 +779,14 @@ static int32_t x5_write_fc(const bpu_core_hw_inst_t *cinst, struct bpu_fc *fc,
 			   uint32_t offpos)
 {
 	bpu_core_hw_inst_t *inst = (bpu_core_hw_inst_t *)cinst;
+	struct x5_core_state *st;
 	const u8 *data;
 	u32 cons_reg, prod_reg, ctrl_reg;
 	u32 prod_val, cons_val, prio, cap, start, free, n, nwrite;
-	u32 new_start, new_wrap;
+	u32 new_start, new_wrap, ring_sel;
+	unsigned long fl;
 	void *ring;
+	int32_t ret;
 
 	if (!inst || !fc || !fc->fc_data)
 		return -EINVAL;
@@ -738,29 +802,34 @@ static int32_t x5_write_fc(const bpu_core_hw_inst_t *cinst, struct bpu_fc *fc,
 	 * - hw_prio_en != 0: hardware priorities are inverted relative to the
 	 *   ring registers: priority 0 -> ring 1 (task array 0), priority 1
 	 *   -> ring 0 (task array 1).
+	 *
+	 * Serialize the whole read/copy/publish sequence with the lean submit
+	 * and ring teardown. The framework's hw_io_spin_lock is held by the
+	 * caller; order: framework -> ring.
 	 */
-	{
-		u32 ring_sel;
+	spin_lock_irqsave(&x5_ring_lock, fl);
+	st = x5_state_for(inst);
+	if (inst->hw_prio_en)
+		ring_sel = prio ? 0u : 1u;
+	else
+		ring_sel = 0u;
 
-		if (inst->hw_prio_en)
-			ring_sel = prio ? 0u : 1u;
-		else
-			ring_sel = 0u;
-
-		if (ring_sel == 0) {
-			cons_reg = X5_REG_RING0_CONS;
-			prod_reg = X5_REG_RING0_PROD;
-			ctrl_reg = X5_REG_RING0_CTRL;
-			ring = inst->task_base[1];
-		} else {
-			cons_reg = X5_REG_RING1_CONS;
-			prod_reg = X5_REG_RING1_PROD;
-			ctrl_reg = X5_REG_RING1_CTRL;
-			ring = inst->task_base[0];
-		}
+	if (ring_sel == 0) {
+		cons_reg = X5_REG_RING0_CONS;
+		prod_reg = X5_REG_RING0_PROD;
+		ctrl_reg = X5_REG_RING0_CTRL;
+		ring = inst->task_base[1];
+	} else {
+		cons_reg = X5_REG_RING1_CONS;
+		prod_reg = X5_REG_RING1_PROD;
+		ctrl_reg = X5_REG_RING1_CTRL;
+		ring = inst->task_base[0];
 	}
-	if (!ring)
-		return -ENODEV;
+	if (!ring || !inst->base ||
+	    (st && READ_ONCE(st->ring_off))) {
+		ret = -ENODEV;
+		goto out;
+	}
 
 	{
 		u32 ctrl_val = readl(inst->base + ctrl_reg);
@@ -770,7 +839,9 @@ static int32_t x5_write_fc(const bpu_core_hw_inst_t *cinst, struct bpu_fc *fc,
 		 * programmed.  Restore the registers before the next
 		 * submission; this path is atomic-safe and rings stay mapped. */
 		if ((ctrl_val & X5_RING_IDX_MASK) != X5_RING_IDX_MASK) {
-			x5_hw_program_regs(inst);
+			ret = x5_hw_program_regs(inst);
+			if (ret)
+				goto out;
 			ctrl_val = readl(inst->base + ctrl_reg);
 		}
 		cap = (ctrl_val & X5_RING_IDX_MASK) + 1;
@@ -797,15 +868,19 @@ static int32_t x5_write_fc(const bpu_core_hw_inst_t *cinst, struct bpu_fc *fc,
 	}
 
 	nwrite = min(n, free);
-	if (!nwrite)
-		return 0;
+	if (!nwrite) {
+		ret = 0;
+		goto out;
+	}
 
 	/* The device ABI is directly reachable: never trust slice_num
 	 * beyond the framework's length-sized buffer (the tail patch below
 	 * would otherwise be an out-of-bounds kernel write). */
 	if (!fc->info.slice_num ||
-	    (u64)fc->info.slice_num * X5_TASK_SIZE > fc->info.length)
-		return -EINVAL;
+	    (u64)fc->info.slice_num * X5_TASK_SIZE > fc->info.length) {
+		ret = -EINVAL;
+		goto out;
+	}
 
 	data = (const u8 *)fc->fc_data;
 
@@ -817,11 +892,7 @@ static int32_t x5_write_fc(const bpu_core_hw_inst_t *cinst, struct bpu_fc *fc,
 		tail[2] = fc->hw_id;
 	}
 
-	/* Serialize with the lean submit and ring teardown. The framework's
-	 * hw_io_spin_lock is held by the caller; order: framework -> ring. */
-	spin_lock(&x5_ring_lock);
 	x5_ring_copy(ring, data + offpos * X5_TASK_SIZE, start, nwrite);
-	spin_unlock(&x5_ring_lock);
 
 	new_start = start + nwrite;
 	new_wrap = prod_val & X5_RING_WRAP;
@@ -837,57 +908,50 @@ static int32_t x5_write_fc(const bpu_core_hw_inst_t *cinst, struct bpu_fc *fc,
 	 * core.  The oldest entry per priority is what an error completion with
 	 * id 0 is attributed to; normal completions pop their id below.
 	 */
-	if (fc->hw_id && (offpos + nwrite >= fc->info.slice_num)) {
-		struct x5_core_state *st = x5_state_for(inst);
+	if (fc->hw_id && (offpos + nwrite >= fc->info.slice_num) && st) {
+		u32 bp = inst->hw_prio_en ?
+			 ((fc->hw_id >> X5_PRIO_OFFSET) & 1u) : 0u;
+		unsigned long bfl;
 
-		if (st) {
-			u32 bp = inst->hw_prio_en ?
-				 ((fc->hw_id >> X5_PRIO_OFFSET) & 1u) : 0u;
-			unsigned long fl;
+		spin_lock_irqsave(&st->book_lock, bfl);
+		/*
+		 * Vendor task_id_record/task_id_nb_record update: record this
+		 * priority's submitted id and the other priority's id at this
+		 * point.  Used by the hw_prio_en=1 read path.
+		 */
+		st->rec[bp] = fc->hw_id;
+		st->nb[bp] = st->rec[bp ^ 1u];
+		x5_dbg_log("x5dbg write id=%x prio=%u ring_sel=%u start=%u n=%u rec=%x/%x nb=%x/%x\n",
+			   fc->hw_id, bp,
+			   (inst->hw_prio_en ? (bp ? 0u : 1u) : 0u),
+			   start, nwrite, st->rec[0], st->rec[1],
+			   st->nb[0], st->nb[1]);
+		if (!inst->hw_prio_en) {
+			u32 next = (st->book_tail[bp] + 1u) %
+				   X5_BOOK_DEPTH;
 
-			spin_lock_irqsave(&st->book_lock, fl);
-			/*
-			 * Vendor task_id_record/task_id_nb_record update: record this
-			 * priority's submitted id and the other priority's id at this
-			 * point.  Used by the hw_prio_en=1 read path.
-			 */
-			st->rec[bp] = fc->hw_id;
-			st->nb[bp] = st->rec[bp ^ 1u];
-			x5_dbg_log("x5dbg write id=%x prio=%u ring_sel=%u start=%u n=%u rec=%x/%x nb=%x/%x\n",
-				   fc->hw_id, bp,
-				   (inst->hw_prio_en ? (bp ? 0u : 1u) : 0u),
-				   start, nwrite, st->rec[0], st->rec[1],
-				   st->nb[0], st->nb[1]);
-			if (!inst->hw_prio_en) {
-				u32 next = (st->book_tail[bp] + 1u) %
-					   X5_BOOK_DEPTH;
-
-				if (next == st->book_head[bp])
-					st->book_head[bp] =
-						(st->book_head[bp] + 1u) %
-						X5_BOOK_DEPTH;
-				st->book_ids[bp][st->book_tail[bp]] = fc->hw_id;
-				st->book_tail[bp] = next;
-			}
-			spin_unlock_irqrestore(&st->book_lock, fl);
+			if (next == st->book_head[bp])
+				st->book_head[bp] =
+					(st->book_head[bp] + 1u) %
+					X5_BOOK_DEPTH;
+			st->book_ids[bp][st->book_tail[bp]] = fc->hw_id;
+			st->book_tail[bp] = next;
 		}
+		spin_unlock_irqrestore(&st->book_lock, bfl);
 	}
-	{
-		struct x5_core_state *st = x5_state_for(inst);
-		u32 ring_sel = inst->hw_prio_en ? (prio ? 0u : 1u) : 0u;
-
-		x5_ev(st, X5_EV_WRITE, fc->hw_id, (u32)nwrite,
-		      (prio & 1u) | (ring_sel << 8), start, new_start,
-		      st ? data_race(READ_ONCE(st->rec[0])) : 0,
-		      st ? data_race(READ_ONCE(st->rec[1])) : 0,
-		      st ? data_race(READ_ONCE(st->nb[0])) : 0,
-		      st ? data_race(READ_ONCE(st->nb[1])) : 0,
-		      inst->hw_prio_en);
-	}
+	x5_ev(st, X5_EV_WRITE, fc->hw_id, (u32)nwrite,
+	      (prio & 1u) | (ring_sel << 8), start, new_start,
+	      st ? data_race(READ_ONCE(st->rec[0])) : 0,
+	      st ? data_race(READ_ONCE(st->rec[1])) : 0,
+	      st ? data_race(READ_ONCE(st->nb[0])) : 0,
+	      st ? data_race(READ_ONCE(st->nb[1])) : 0,
+	      inst->hw_prio_en);
 	writel(prod_val, inst->base + prod_reg);
 	fc->index = new_start;
-
-	return (int32_t)nwrite;
+	ret = (int32_t)nwrite;
+out:
+	spin_unlock_irqrestore(&x5_ring_lock, fl);
+	return ret;
 }
 
 /*
@@ -978,11 +1042,15 @@ static int32_t x5_read_fc(const bpu_core_hw_inst_t *cinst, uint32_t *hw_id,
 	bpu_core_hw_inst_t *inst = (bpu_core_hw_inst_t *)cinst;
 	struct x5_core_state *st;
 	struct semaphore *sem;
-	u32 status, id;
+	u32 status, id, lean_gen;
 
 	if (!inst)
 		return -EINVAL;
 	st = x5_state_for(inst);
+	/* Snapshot the session before touching the completion registers: if a
+	 * detach/re-attach happens while they are read, complete() sees the
+	 * generation changed and drops what belongs to the old session. */
+	lean_gen = x5_lean_session_gen(inst);
 
 	status = readl(inst->base + X5_REG_DONE_STATUS);
 	writel(status, inst->base + X5_REG_DONE_STATUS);
@@ -994,7 +1062,7 @@ static int32_t x5_read_fc(const bpu_core_hw_inst_t *cinst, uint32_t *hw_id,
 	if (sem && (status & 0x2))
 		up(sem);
 
-	if (x5_lean_active(inst)) {
+	if (lean_gen) {
 		if (status & 0x4) {
 			u32 info0 = readl(inst->base + 0x5c);
 			u32 info1 = readl(inst->base + 0x60);
@@ -1010,7 +1078,7 @@ static int32_t x5_read_fc(const bpu_core_hw_inst_t *cinst, uint32_t *hw_id,
 		 * not a completion: DMA-clear/spurious events must not wake a
 		 * reader with a zero-id record. */
 		if (id)
-			x5_lean_complete(inst, id, status);
+			x5_lean_complete(inst, lean_gen, id, status);
 		return 0;
 	}
 
@@ -1117,21 +1185,20 @@ static int32_t x5_read_fc(const bpu_core_hw_inst_t *cinst, uint32_t *hw_id,
 static int x5_lean_submit(struct file *f, unsigned long arg)
 {
 	struct bpu_lean_submit s;
-	bpu_core_hw_inst_t *inst = data_race(READ_ONCE(x5_lean.inst));
+	bpu_core_hw_inst_t *inst;
 	struct x5_core_state *st;
 	size_t bytes;
 	u8 *tmp;
-	u32 cap, prod, cons, start, free, ns, nw;
-	unsigned long fl;
-	int ret = 0;
+	u32 cap, prod, cons, start, free, ns, nw, gen, i, nsig = 0;
+	unsigned long fl, lfl;
+	int ret;
 
-	if (!data_race(READ_ONCE(x5_lean.attached)) || !inst)
-		return -ENODEV;
 	/* Tasks go into the ring with the session's own hardware ids, so a file
 	 * that does not own the session must not be able to put them there: its
 	 * entries would be completed against someone else's queue. */
-	if (!x5_lean_owner(f))
-		return -ENOTCONN;
+	ret = x5_lean_session_get(f, &inst, &gen);
+	if (ret)
+		return ret;
 	if (copy_from_user(&s, (void __user *)arg, sizeof(s)))
 		return -EFAULT;
 	if (!s.ntask || s.ntask > X5_TASK_CAPACITY)
@@ -1158,11 +1225,35 @@ static int x5_lean_submit(struct file *f, unsigned long arg)
 	}
 	((u32 *)(tmp + (s.ntask - 1) * X5_TASK_SIZE))[2] = s.hw_id;
 
+	/* Reserve one completion slot per task the hardware will signal: the
+	 * device completes a task only when its word 2 (the hardware id) is
+	 * non-zero, and the patch above gives the last slice the session's id,
+	 * so a batch of ntask slices typically signals one completion, not
+	 * ntask.  The hardware frees ring entries as tasks finish even if the
+	 * owner never reads completions, so ring free space alone does not
+	 * bound the queue; outstanding counts every signaled task until its
+	 * completion is read (or dropped by the failsafe). */
+	for (i = 0; i < s.ntask; i++)
+		if (((const u32 *)tmp)[i * (X5_TASK_SIZE / sizeof(u32)) + 2])
+			nsig++;
+
 	/* Serialize with framework submissions and ring teardown: a batch
-	 * must not overwrite another producer's or land in freed DMA. */
-	st = x5_state_for(inst);
+	 * must not overwrite another producer's or land in freed DMA. Hold
+	 * x5_lean.lock from revalidation through publication too, so a
+	 * detach/re-attach cannot change the session under the staged batch. */
 	spin_lock_irqsave(&x5_ring_lock, fl);
-	if ((st && st->ring_off) || !inst->task_base[1] || !inst->base) {
+	spin_lock_irqsave(&x5_lean.lock, lfl);
+	if (!READ_ONCE(x5_lean.attached) || !READ_ONCE(x5_lean.inst)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (READ_ONCE(x5_lean.owner) != f ||
+	    READ_ONCE(x5_lean.inst) != inst || x5_lean.generation != gen) {
+		ret = -ENOTCONN;
+		goto out;
+	}
+	st = x5_state_for(inst);
+	if ((st && READ_ONCE(st->ring_off)) || !inst->task_base[1] || !inst->base) {
 		ret = -ENODEV;
 		goto out;
 	}
@@ -1171,7 +1262,9 @@ static int x5_lean_submit(struct file *f, unsigned long arg)
 		u32 ctrl_val = readl(inst->base + X5_REG_RING0_CTRL);
 
 		if ((ctrl_val & X5_RING_IDX_MASK) != X5_RING_IDX_MASK) {
-			x5_hw_program_regs(inst);
+			ret = x5_hw_program_regs(inst);
+			if (ret)
+				goto out;
 			ctrl_val = readl(inst->base + X5_REG_RING0_CTRL);
 		}
 		cap = (ctrl_val & X5_RING_IDX_MASK) + 1;
@@ -1190,32 +1283,11 @@ static int x5_lean_submit(struct file *f, unsigned long arg)
 		ret = -EAGAIN;
 		goto out;
 	}
-	{
-		unsigned long lfl;
-		u32 i, nsig = 0;
-
-		/* Reserve one completion slot per task the hardware will
-		 * signal: the device completes a task only when its word 2
-		 * (the hardware id) is non-zero, and the patch above gives
-		 * the last slice the session's id, so a batch of ntask
-		 * slices typically signals one completion, not ntask.
-		 * The hardware frees ring entries as tasks finish even if
-		 * the owner never reads completions, so ring free space
-		 * alone does not bound the queue; outstanding counts every
-		 * signaled task until its completion is read (or dropped by
-		 * the failsafe). */
-		for (i = 0; i < s.ntask; i++)
-			if (((const u32 *)tmp)[i * (X5_TASK_SIZE / sizeof(u32)) + 2])
-				nsig++;
-		spin_lock_irqsave(&x5_lean.lock, lfl);
-		if (x5_lean.outstanding + nsig > X5_LEAN_COMP_DEPTH) {
-			spin_unlock_irqrestore(&x5_lean.lock, lfl);
-			ret = -EAGAIN;
-			goto out;
-		}
-		x5_lean.outstanding += nsig;
-		spin_unlock_irqrestore(&x5_lean.lock, lfl);
+	if (x5_lean.outstanding + nsig > X5_LEAN_COMP_DEPTH) {
+		ret = -EAGAIN;
+		goto out;
 	}
+	x5_lean.outstanding += nsig;
 
 	x5_ring_copy(inst->task_base[1], tmp, start, s.ntask);
 
@@ -1228,7 +1300,9 @@ static int x5_lean_submit(struct file *f, unsigned long arg)
 	prod = (prod & ~(X5_RING_IDX_MASK | X5_RING_WRAP)) | ns | nw;
 	wmb();
 	writel(prod, inst->base + X5_REG_RING0_PROD);
+	ret = 0;
 out:
+	spin_unlock_irqrestore(&x5_lean.lock, lfl);
 	spin_unlock_irqrestore(&x5_ring_lock, fl);
 	kvfree(tmp);
 	return ret;
@@ -1312,32 +1386,51 @@ static __poll_t x5_lean_fops_poll(struct file *f, poll_table *pt)
 static long x5_lean_fops_ioctl(struct file *f, unsigned int cmd,
 			       unsigned long arg)
 {
-	bpu_core_hw_inst_t *inst = data_race(READ_ONCE(x5_lean.inst));
-
 	switch (cmd) {
 	case BPU_LEAN_ATTACH: {
+		bpu_core_hw_inst_t *inst;
+		struct x5_core_state *st;
+		unsigned long rfl, lfl;
+		long ret = 0;
 		u32 idx;
-		unsigned long fl;
 
 		if (copy_from_user(&idx, (void __user *)arg, sizeof(idx)))
 			return -EFAULT;
-		if (!inst)
-			return -ENODEV;
-		if ((int)idx != inst->index)
-			return -EINVAL;
-		spin_lock_irqsave(&x5_lean.lock, fl);
+		/* Revalidate and attach under the ring lock as well as the
+		 * session lock: core teardown holds ring -> lean while clearing
+		 * x5_lean.inst, so attach cannot resurrect a torn-down core. */
+		spin_lock_irqsave(&x5_ring_lock, rfl);
+		spin_lock_irqsave(&x5_lean.lock, lfl);
+		inst = READ_ONCE(x5_lean.inst);
+		if (!inst) {
+			ret = -ENODEV;
+			goto out_attach;
+		}
+		if ((int)idx != inst->index) {
+			ret = -EINVAL;
+			goto out_attach;
+		}
+		st = x5_state_for(inst);
+		if ((st && READ_ONCE(st->ring_off)) || !inst->task_base[1] ||
+		    !inst->base) {
+			ret = -ENODEV;
+			goto out_attach;
+		}
 		if (x5_lean.attached) {
-			spin_unlock_irqrestore(&x5_lean.lock, fl);
-			return -EBUSY;
+			ret = -EBUSY;
+			goto out_attach;
 		}
 		x5_lean.head = 0;
 		x5_lean.tail = 0;
 		x5_lean.dropped = 0;
 		x5_lean.outstanding = 0;
+		x5_lean_next_generation();
 		x5_lean.owner = f;
 		WRITE_ONCE(x5_lean.attached, true);
-		spin_unlock_irqrestore(&x5_lean.lock, fl);
-		return 0;
+out_attach:
+		spin_unlock_irqrestore(&x5_lean.lock, lfl);
+		spin_unlock_irqrestore(&x5_ring_lock, rfl);
+		return ret;
 	}
 	case BPU_LEAN_DETACH: {
 		unsigned long fl;

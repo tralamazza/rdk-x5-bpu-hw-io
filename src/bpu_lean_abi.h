@@ -11,7 +11,7 @@
  * One session, one owner.  The completion queue carries no session tag, so the
  * module keys the queue on the struct file that called BPU_LEAN_ATTACH: only
  * that file may DETACH, read completions or submit.  Opening /dev/bpu_ring is
- * not claiming it - the node is mode 664, so any local process can open it, and
+ * not claiming it - the node is mode 0664, so any local process can open it, and
  * the module used to clear the session on *any* close of it: an ls(1), a shell
  * glob, or a second client gave up on a timeout and closed, and the running
  * session silently stopped receiving its completions and waited forever for
