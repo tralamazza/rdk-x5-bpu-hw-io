@@ -55,3 +55,22 @@ Description: Open BPU hardware-I/O kernel module for the RDK X5
  bpu_framework/bpu_cores modules and adds /dev/bpu_ring, a lean single-owner
  submission ring.
 
+Package: bpu-hw-io-x5
+Version: 0.1.9-1
+Architecture: arm64
+Maintainer: RDK X5 BPU hw-io maintainers <noreply@github.com>
+Depends: kmod
+Recommends: hobot-boot
+Filename: pool/main/b/bpu-hw-io-x5/bpu-hw-io-x5_0.1.9-1_arm64.deb
+Size: 152840
+MD5sum: e822f2ab66903a84039215bfe7b17a49
+SHA1: af99c256929d452b6130dbef9c41c3dce000fa98
+SHA256: 5f5fb07a467e09bf6670c7c32f8deb62aaafd0dabfe4c56215370342e2da9b02
+Section: kernel
+Priority: optional
+Description: Open BPU hardware-I/O kernel module for the RDK X5
+ GPL-2.0 replacement for the vendor bpu_hw_io_x5 driver on a stock RDK X5
+ running the vendor Ubuntu image on kernel 6.1.83.  Loads on the stock
+ bpu_framework/bpu_cores modules and adds /dev/bpu_ring, a lean single-owner
+ submission ring.
+
