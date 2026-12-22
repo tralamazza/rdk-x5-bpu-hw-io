@@ -2,15 +2,15 @@ Origin: bpu-hw-io-x5
 Label: bpu-hw-io-x5
 Suite: jammy
 Codename: jammy
-Date: Mon, 21 Dec 2026 17:55:38 GMT
+Date: Tue, 22 Dec 2026 14:51:07 GMT
 Architectures: arm64
 Components: main
 MD5Sum:
- f45c09f272cd5b5682b0ff59cc450a4f 1476 main/binary-arm64/Packages
- 1a086f05562961955760c9f59206e84a 626 main/binary-arm64/Packages.gz
+ 954470b5646d6304da84f49132ca7920 2214 main/binary-arm64/Packages
+ a04392169854e9ef65966ae029774c57 737 main/binary-arm64/Packages.gz
 SHA1:
- 5eadece6a9f371c9de4c41b84465e6e87f347fe4 1476 main/binary-arm64/Packages
- 7c91ce5f170011294891af0b50f45b9e04885c09 626 main/binary-arm64/Packages.gz
+ ecb97a0e3a6b92eab6101e5cb5a13fb1312434ea 2214 main/binary-arm64/Packages
+ 4f027eae86e87f2c161385a99274bab8942b6c78 737 main/binary-arm64/Packages.gz
 SHA256:
- 8c59ab19b6d7362f21bd4a9d8dccf568252777bd87bd3a2525db8eb36e37398a 1476 main/binary-arm64/Packages
- 6f62f1790846ee0b58a55e3d852558656fe2c7852272588eb53657d94486eee0 626 main/binary-arm64/Packages.gz
+ 93027eec6d85c2e3919b3dcf8648232327412f5fb30f4294ca942cd075450d82 2214 main/binary-arm64/Packages
+ 0d03560674c57a9a76f9abba72b746f64df0870a05b025acbaa2669fbfd9faeb 737 main/binary-arm64/Packages.gz

@@ -2,19 +2,19 @@ Origin: bpu-hw-io-x5
 Label: bpu-hw-io-x5
 Suite: jammy
 Codename: jammy
-Date: Mon, 21 Dec 2026 17:55:38 GMT
+Date: Tue, 22 Dec 2026 14:51:07 GMT
 Architectures: arm64
 Components: main
 Description: Open BPU hardware-I/O module for the RDK X5
 MD5Sum:
- f45c09f272cd5b5682b0ff59cc450a4f 1476 main/binary-arm64/Packages
- 1a086f05562961955760c9f59206e84a 626 main/binary-arm64/Packages.gz
- 62acd99015f54646e0ba509d7a8b7bcf 648 main/binary-arm64/Release
+ 954470b5646d6304da84f49132ca7920 2214 main/binary-arm64/Packages
+ a04392169854e9ef65966ae029774c57 737 main/binary-arm64/Packages.gz
+ 22be940e30dfc7ab959c2dd1e5661ca4 648 main/binary-arm64/Release
 SHA1:
- 5eadece6a9f371c9de4c41b84465e6e87f347fe4 1476 main/binary-arm64/Packages
- 7c91ce5f170011294891af0b50f45b9e04885c09 626 main/binary-arm64/Packages.gz
- 4ad590dda184731a2dbb72fc4408c8b84d774741 648 main/binary-arm64/Release
+ ecb97a0e3a6b92eab6101e5cb5a13fb1312434ea 2214 main/binary-arm64/Packages
+ 4f027eae86e87f2c161385a99274bab8942b6c78 737 main/binary-arm64/Packages.gz
+ 61547b4076be4c101074faf4add6013af8842424 648 main/binary-arm64/Release
 SHA256:
- 8c59ab19b6d7362f21bd4a9d8dccf568252777bd87bd3a2525db8eb36e37398a 1476 main/binary-arm64/Packages
- 6f62f1790846ee0b58a55e3d852558656fe2c7852272588eb53657d94486eee0 626 main/binary-arm64/Packages.gz
- a27751c729acf21adfa1e3abe177d3cc21de0a2da4e0f0523b4615677dba6cd2 648 main/binary-arm64/Release
+ 93027eec6d85c2e3919b3dcf8648232327412f5fb30f4294ca942cd075450d82 2214 main/binary-arm64/Packages
+ 0d03560674c57a9a76f9abba72b746f64df0870a05b025acbaa2669fbfd9faeb 737 main/binary-arm64/Packages.gz
+ b359140de02c56725332fecf9b5fd417dd91adf1cd293a9a13ea995a7c56e70d 648 main/binary-arm64/Release
