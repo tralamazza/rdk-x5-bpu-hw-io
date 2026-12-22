@@ -1721,4 +1721,4 @@ module_exit(bpu_hw_io_x5_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("RDK X5 BPU hardware I/O (open, replaces bpu_hw_io_x5.o_shipped)");
 MODULE_AUTHOR("RDK X5 open BPU project");
-MODULE_VERSION("0.1.7");
+MODULE_VERSION("0.1.8");
