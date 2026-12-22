@@ -266,14 +266,16 @@ struct x5_core_state *x5_state_for(bpu_core_hw_inst_t *inst)
  * One ring, one session, and the completion queue cannot tell two clients apart,
  * so exactly one struct file owns the attach state: only that file may detach,
  * read the completions or submit into the ring. Without an owner any open()
- * plus close() of the node (it is world-writable: mode 0664) cleared
- * `attached`, and the session that was really running stopped receiving
- * completions and waited for one forever - the node gave its own holder no
- * error to notice by. `owner` is set and cleared under x5_lean.lock.
+ * plus close() of the node (the node is group-writable and world-readable:
+ * mode 0664) cleared `attached`, and the session that was really running
+ * stopped receiving completions and waited for one forever - the node gave its
+ * own holder no error to notice by. `owner` is set and cleared under
+ * x5_lean.lock. Mutating ioctls also require a writable file descriptor.
  */
 static struct x5_lean {
 	struct miscdevice misc;
 	spinlock_t lock;
+	struct mutex read_mutex;
 	wait_queue_head_t wq;
 	bool attached;
 	struct file *owner;
@@ -1312,43 +1314,53 @@ static ssize_t x5_lean_fops_read(struct file *f, char __user *buf,
 				 size_t count, loff_t *ppos)
 {
 	struct bpu_lean_completion tmp[16];
-	u32 n = 0, i, avail;
+	u32 n = 0, i, avail, gen = 0, tail = 0;
 	unsigned long fl;
+	ssize_t ret;
 
 	if (count < sizeof(tmp[0]))
 		return -EINVAL;
+
+	/* Serialize readers: a record must not be consumed by two readers while
+	 * one of them is copying it to user space. The spinlock is not held across
+	 * copy_to_user(), which may sleep. */
+	ret = mutex_lock_interruptible(&x5_lean.read_mutex);
+	if (ret)
+		return ret;
+
 	for (;;) {
 		spin_lock_irqsave(&x5_lean.lock, fl);
 		if (!x5_lean.attached) {
 			spin_unlock_irqrestore(&x5_lean.lock, fl);
-			return -ENODEV;
+			ret = -ENODEV;
+			goto out;
 		}
 		/* Re-check ownership under the lock: a detach followed by a new
 		 * ATTACH can happen between wake-up and the drain, and a stale
 		 * reader must not consume the new session's completions. */
 		if (x5_lean.owner != f) {
 			spin_unlock_irqrestore(&x5_lean.lock, fl);
-			return -ENOTCONN;
+			ret = -ENOTCONN;
+			goto out;
 		}
+		gen = x5_lean.generation;
 		avail = x5_lean.head - x5_lean.tail;
 		if (avail) {
 			n = min_t(u32, avail,
 				  (u32)min_t(size_t, count / sizeof(tmp[0]),
 					     ARRAY_SIZE(tmp)));
+			tail = x5_lean.tail;
 			for (i = 0; i < n; i++)
-				tmp[i] = x5_lean.comp[(x5_lean.tail + i) %
+				tmp[i] = x5_lean.comp[(tail + i) %
 						      X5_LEAN_COMP_DEPTH];
-			x5_lean.tail += n;
-			if (x5_lean.outstanding >= n)
-				x5_lean.outstanding -= n;
-			else
-				x5_lean.outstanding = 0;
 			spin_unlock_irqrestore(&x5_lean.lock, fl);
 			break;
 		}
 		spin_unlock_irqrestore(&x5_lean.lock, fl);
-		if (f->f_flags & O_NONBLOCK)
-			return -EAGAIN;
+		if (f->f_flags & O_NONBLOCK) {
+			ret = -EAGAIN;
+			goto out;
+		}
 		/* The wait condition runs outside the lock: head, tail and owner
 		 * move in hard-irq/other-process context, and this only has to be
 		 * re-evaluated after each wake - the drain loop under
@@ -1358,12 +1370,43 @@ static ssize_t x5_lean_fops_read(struct file *f, char __user *buf,
 					     data_race(READ_ONCE(x5_lean.head)) !=
 					       data_race(READ_ONCE(x5_lean.tail)) ||
 					     !data_race(READ_ONCE(x5_lean.attached)) ||
-					     data_race(READ_ONCE(x5_lean.owner)) != f))
-			return -ERESTARTSYS;
+					     data_race(READ_ONCE(x5_lean.owner)) != f ||
+					     data_race(READ_ONCE(x5_lean.generation)) != gen)) {
+			ret = -ERESTARTSYS;
+			goto out;
+		}
 	}
-	if (copy_to_user(buf, tmp, (size_t)n * sizeof(tmp[0])))
-		return -EFAULT;
-	return (ssize_t)n * sizeof(tmp[0]);
+
+	if (copy_to_user(buf, tmp, (size_t)n * sizeof(tmp[0]))) {
+		ret = -EFAULT;
+		goto out;
+	}
+
+	spin_lock_irqsave(&x5_lean.lock, fl);
+	if (!x5_lean.attached || x5_lean.owner != f ||
+	    x5_lean.generation != gen) {
+		/* The copy succeeded, but the session changed while it slept.
+		 * Do not commit into a new session; ATTACH resets the old queue. */
+		spin_unlock_irqrestore(&x5_lean.lock, fl);
+		ret = (ssize_t)n * sizeof(tmp[0]);
+		goto out;
+	}
+	if (x5_lean.tail != tail) {
+		spin_unlock_irqrestore(&x5_lean.lock, fl);
+		ret = -EIO;
+		goto out;
+	}
+	/* Commit consumption only after the user copy succeeded. */
+	x5_lean.tail += n;
+	if (x5_lean.outstanding >= n)
+		x5_lean.outstanding -= n;
+	else
+		x5_lean.outstanding = 0;
+	spin_unlock_irqrestore(&x5_lean.lock, fl);
+	ret = (ssize_t)n * sizeof(tmp[0]);
+out:
+	mutex_unlock(&x5_lean.read_mutex);
+	return ret;
 }
 
 static __poll_t x5_lean_fops_poll(struct file *f, poll_table *pt)
@@ -1386,6 +1429,10 @@ static __poll_t x5_lean_fops_poll(struct file *f, poll_table *pt)
 static long x5_lean_fops_ioctl(struct file *f, unsigned int cmd,
 			       unsigned long arg)
 {
+	if ((cmd == BPU_LEAN_ATTACH || cmd == BPU_LEAN_SUBMIT ||
+	     cmd == BPU_LEAN_DETACH) && !(f->f_mode & FMODE_WRITE))
+		return -EACCES;
+
 	switch (cmd) {
 	case BPU_LEAN_ATTACH: {
 		bpu_core_hw_inst_t *inst;
@@ -1678,6 +1725,7 @@ static int __init bpu_hw_io_x5_init(void)
 				    &x5_events_fops);
 	}
 
+	mutex_init(&x5_lean.read_mutex);
 	init_waitqueue_head(&x5_lean.wq);
 	x5_lean.misc.fops = &x5_lean_fops;
 	pr_info("RDK X5 BPU hw-io (open) registering, version 0x%08x\n",

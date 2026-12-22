@@ -11,8 +11,9 @@
  * One session, one owner.  The completion queue carries no session tag, so the
  * module keys the queue on the struct file that called BPU_LEAN_ATTACH: only
  * that file may DETACH, read completions or submit.  Opening /dev/bpu_ring is
- * not claiming it - the node is mode 0664, so any local process can open it, and
- * the module used to clear the session on *any* close of it: an ls(1), a shell
+ * not claiming it - the node is mode 0664, so open permission alone is not
+ * sufficient: ATTACH, SUBMIT and DETACH require a writable descriptor.  The
+ * module used to clear the session on *any* close of it: an ls(1), a shell
  * glob, or a second client gave up on a timeout and closed, and the running
  * session silently stopped receiving its completions and waited forever for
  * one.  Errors, for a file that is not the owner:
@@ -24,6 +25,7 @@
  *   read     ENOTCONN  not this file's completions (ENODEV: no session)
  *   poll     POLLERR   no session, or not this file's session
  *
+ * ATTACH, SUBMIT and DETACH on a read-only descriptor return EACCES.
  * Closing the owner's descriptor ends the session; disabling the core also
  * ends it.  tests/ring_owner.c asserts all of the above on a board while a
  * BPU session is held open; scripts/install-module.sh runs it as a gate.

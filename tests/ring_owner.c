@@ -5,7 +5,7 @@
  * The lean ring carries one session and its completion queue cannot tell two
  * clients apart, so the kernel has to know which struct file owns it. Before
  * the module tracked an owner, any file that could open the node (mode 0664,
- * world read/write) could
+ * group-writable/world-readable) could
  *
  *   - end someone else's session by closing its own descriptor,
  *   - end it outright with BPU_LEAN_DETACH,
@@ -73,7 +73,7 @@ int main(void)
 	struct bpu_lean_submit s = { .data = 0, .ntask = 0, .hw_id = 0 };
 	char buf[64];
 	struct pollfd pf;
-	int a, b, c, rc, err;
+	int a, b, c, d, rc, err;
 
 	a = attach_session(&err);
 	if (a < 0) {
@@ -112,6 +112,23 @@ int main(void)
 	}
 	check("second attach is refused", rc < 0 && errno == EBUSY,
 	      rc < 0 ? strerror(errno) : "accepted a second session");
+
+	d = open(NODE, O_RDONLY | O_NONBLOCK);
+	if (d < 0) {
+		check("read-only attach is refused", 0, strerror(errno));
+	} else {
+		errno = 0;
+		{
+			__u32 idx = 0;
+
+			rc = ioctl(d, BPU_LEAN_ATTACH, &idx);
+		}
+		check("read-only attach is refused", rc < 0 && errno == EACCES,
+		      rc < 0 ? strerror(errno) : "read-only descriptor was accepted");
+		if (rc == 0)
+			ioctl(d, BPU_LEAN_DETACH);
+		close(d);
+	}
 
 	errno = 0;
 	rc = (int)read(b, buf, sizeof(buf));
