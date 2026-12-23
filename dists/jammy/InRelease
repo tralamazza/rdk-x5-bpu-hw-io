@@ -5,35 +5,35 @@ Origin: bpu-hw-io-x5
 Label: bpu-hw-io-x5
 Suite: jammy
 Codename: jammy
-Date: Tue, 22 Dec 2026 23:11:36 GMT
+Date: Wed, 23 Dec 2026 03:56:40 GMT
 Architectures: arm64
 Components: main
 Description: Open BPU hardware-I/O module for the RDK X5
 MD5Sum:
- c78c4c646ee9289d8dd02c05767af235 2952 main/binary-arm64/Packages
- 9af9e1753d131ade2ee9c72c052caff1 843 main/binary-arm64/Packages.gz
- 66e5fafd436c3b913dfd1a0dff46d32d 648 main/binary-arm64/Release
+ d3c570907e75a1460cee0f4c5dbdeaf6 3692 main/binary-arm64/Packages
+ 7c75c611c655cd891d832cab2da0242f 951 main/binary-arm64/Packages.gz
+ a7b78b268e79aefc203f044e5e55a6a0 648 main/binary-arm64/Release
 SHA1:
- 66387aa96ae208ea6b51a1ee710caed68262d4fc 2952 main/binary-arm64/Packages
- 507f4b0b0cffb585d5d14ccdd5df36aa5636015a 843 main/binary-arm64/Packages.gz
- e8feaea670dfe031c69abaa5b16f2243fa219a68 648 main/binary-arm64/Release
+ e121dcbdc9d5e76578c441ba1a0a1d195a631c85 3692 main/binary-arm64/Packages
+ f012b3b85803f42078261ce7b5d6e85e1175b1be 951 main/binary-arm64/Packages.gz
+ 8fd2afe8271788314f5b5a597275c8c368306184 648 main/binary-arm64/Release
 SHA256:
- e2101843fd3cbc0af1cdb5fd3094720ca866520ce22afc5d6621447221e4f932 2952 main/binary-arm64/Packages
- 3c9537da846098a128cea8f046dbce40ad39eae223f3180431fc42eb4aab16e1 843 main/binary-arm64/Packages.gz
- 5c5ac930f6be5b8fdc157def97fde81dbb1c093b679de20b0f2e3163ee7db32c 648 main/binary-arm64/Release
+ 989fbcd628c9d8e2d5c1bb0dca5def0486cdd18363e6b887a09ae45bd7718a33 3692 main/binary-arm64/Packages
+ 961f52ea42a39ea616767dddfa8aa7e9513312c10e4ffaac04181b5c5ec62b54 951 main/binary-arm64/Packages.gz
+ ae74cde4cf930052f92da7f1b6814e00d612765c003985d74c5b7d273a70eac6 648 main/binary-arm64/Release
 -----BEGIN PGP SIGNATURE-----
 
-iQIzBAEBCgAdFiEEK2g+0an6Gu/qMPca/h/EnjCm4zIFAmsrA6gACgkQ/h/EnjCm
-4zKE3w/+Nm9hYJ76jXMA0jF2opZhvA1GPweS8s4K3FjJocClQPyC1Uwb7sz6djvb
-decCGUWwIOqYkaSmgw+gzzIx7dFjYgedqd+UmG8JN3h0TJjDAa4YHiGnWVYlJKUq
-JvPVQOUG0Z8Oc2ZHhhHErsWD0NaOYL4YVj301bV5SpHzAdkjeURonfLc7t91km1q
-ulZngS173b5YbxY/ne1MRjlgbR2A2loLCqIRQluF1o79knsnc4sOGB5STJgk3EoW
-FmTuxZfxpqjQs3EFXylBDFDqVpoRQXTHe/aQLFEFpRHCIEE7vDDp/xraeiqj5xEP
-9V71tDMPn9o3R2sDoCue2migvNridZTHTlj2gqUHYEhJ2VMZq51ngfeX3CSpFOGa
-/5ki/0XZciiym4OuYw1Cv2kQ4uFJd2vtuZSf0mDVakmItgQYAPkgoY23KMhQzXTY
-gDPfs2Hq9cIxF7NJwSNGvL1WZXvaW1g1xcFVxPttgRMwNRHOiy+DORYN5P/SOHyy
-2DBerCOzP3QyMHolh/UONpzt+Beh+LgHuIfBMiy+ZUxewdK8iY10iIucW8yLf3vH
-0pQ/fBfC6l2K4pevctbI4szJPbACIFBzir01PHTXKlZm97rc/HaAlc7uThoEwzO7
-1gbI6xXWywzfwYReuFMqUzbiE8SVemKuYmBkd8GqzNJWuclaMfM=
-=gm2U
+iQIzBAEBCgAdFiEEK2g+0an6Gu/qMPca/h/EnjCm4zIFAmsrRngACgkQ/h/EnjCm
+4zJ41BAAgRpioi25lUT6Ar+d6uEy0faH6rjynb2dj4otmowxKtt0Cg9zxknLoY5I
+ENHaQDK7yM/jv1vWH1mM60rNJrPchjnxK3bn13NjByXfDF6ALlj9QOD/Qq9LyFwv
+0wwL3qCNyE4eUzFpZKHq3Yc9OyjHCDVUhP/rut6e77iZCGxIYz7Stkz05N8TXIun
+N7e9P3R8tF1WfVojo9aGwcZfraCpMICdYIABFIwRyT4HVwOHkQ0zl+P8pV4fsnow
+D1oJYpaBzJhxNXtwpnvflfGnBPvLX+qyuydxEu+RIWwhE48/e85ZrK/Eh8eYpApe
+6jKG30t5mpbUs5AsVhOm3rE716NvEhuPW9PBrgNR7KX1rzEh7aNWZv8zYkpxm9QR
+tnphNW/4Usd0r90j39m33oQf2thlurBgMPOHt9/Sy1G44xWf95x/C3wLvgvRgwc1
+s43y/vPjYuAekcnoVq+v0b0Brh+NwOX3Y5v6jM8EvgODZ7iQsWrcrT+JaitrTynZ
+DgmrJlu5sMZvbSEqP3xXZrTx/BBuQ7DhSM6kC3+OuDrn8ahAoi/eCMkoUXos/Cjg
+zMJPaZ7OTmysuIapu0aKKClTDc9tLUiv9YfEc+iqfvx571Fx9YFOgb8SR2Sn1HgU
+VZWSdzr0I9IF4RiwFg6xxFChhH3RGwRnJQkzv6SsfDNd5/QbNfA=
+=hNNy
 -----END PGP SIGNATURE-----
