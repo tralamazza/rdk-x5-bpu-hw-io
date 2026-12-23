@@ -46,8 +46,28 @@ jobs:
           name: bpu-hw-io-x5-deb
           path: build/deb/bpu-hw-io-x5_*_arm64.deb
 
+  formal:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install WarpSpec
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/warpspec"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 \
+            https://github.com/praveenperera/warpspec/releases/download/v0.4.0/warpspec-v0.4.0-aarch64-unknown-linux-gnu.tar.gz \
+            -o "$dir/warpspec.tar.gz"
+          echo "4c6001508ae10813f6c120aac82727f97ebc7efa165b84bfe88c9e9d693232b8  $dir/warpspec.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/warpspec.tar.gz" -C "$dir"
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Check lean-ring model
+        run: ./formal/check.sh
+
   release:
-    needs: build
+    needs: [build, formal]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -80,7 +100,7 @@ jobs:
             bpu_hw_io_x5-6.1.83.ko "$deb" SHA256SUMS
 
   publish-apt:
-    needs: build
+    needs: [build, formal]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

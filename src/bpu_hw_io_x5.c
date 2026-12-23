@@ -275,8 +275,8 @@ struct x5_core_state *x5_state_for(bpu_core_hw_inst_t *inst)
 static struct x5_lean {
 	struct miscdevice misc;
 	spinlock_t lock;
-	struct mutex read_mutex;
 	wait_queue_head_t wq;
+	bool read_in_progress;		/* slot; written under lock, READ_ONCE in waits/poll */
 	bool attached;
 	struct file *owner;
 	u32 dropped;		/* completions lost to a full queue */
@@ -1317,17 +1317,16 @@ static ssize_t x5_lean_fops_read(struct file *f, char __user *buf,
 	u32 n = 0, i, avail, gen = 0, tail = 0;
 	unsigned long fl;
 	ssize_t ret;
+	bool have_slot = false;
 
 	if (count < sizeof(tmp[0]))
 		return -EINVAL;
 
-	/* Serialize readers: a record must not be consumed by two readers while
-	 * one of them is copying it to user space. The spinlock is not held across
-	 * copy_to_user(), which may sleep. */
-	ret = mutex_lock_interruptible(&x5_lean.read_mutex);
-	if (ret)
-		return ret;
-
+	/*
+	 * Serialize only the snapshot/copy/commit transaction. A reader waiting
+	 * for data releases the slot, so it cannot block itself or other readers.
+	 * The spinlock is never held across copy_to_user(), which may sleep.
+	 */
 	for (;;) {
 		spin_lock_irqsave(&x5_lean.lock, fl);
 		if (!x5_lean.attached) {
@@ -1335,17 +1334,36 @@ static ssize_t x5_lean_fops_read(struct file *f, char __user *buf,
 			ret = -ENODEV;
 			goto out;
 		}
-		/* Re-check ownership under the lock: a detach followed by a new
-		 * ATTACH can happen between wake-up and the drain, and a stale
-		 * reader must not consume the new session's completions. */
 		if (x5_lean.owner != f) {
 			spin_unlock_irqrestore(&x5_lean.lock, fl);
 			ret = -ENOTCONN;
 			goto out;
 		}
 		gen = x5_lean.generation;
+		if (x5_lean.read_in_progress) {
+			spin_unlock_irqrestore(&x5_lean.lock, fl);
+			if (f->f_flags & O_NONBLOCK) {
+				ret = -EAGAIN;
+				goto out;
+			}
+			if (wait_event_interruptible(x5_lean.wq,
+					!data_race(READ_ONCE(x5_lean.read_in_progress)) ||
+					!data_race(READ_ONCE(x5_lean.attached)) ||
+					data_race(READ_ONCE(x5_lean.owner)) != f ||
+					data_race(READ_ONCE(x5_lean.generation)) != gen)) {
+				ret = -ERESTARTSYS;
+				goto out;
+			}
+			continue;
+		}
+
 		avail = x5_lean.head - x5_lean.tail;
 		if (avail) {
+			/* Claim the slot only for a transaction that has data to
+			 * snapshot. An empty read never advertises itself as a
+			 * reader, so it cannot make another reader wait. */
+			WRITE_ONCE(x5_lean.read_in_progress, true);
+			have_slot = true;
 			n = min_t(u32, avail,
 				  (u32)min_t(size_t, count / sizeof(tmp[0]),
 					     ARRAY_SIZE(tmp)));
@@ -1356,16 +1374,12 @@ static ssize_t x5_lean_fops_read(struct file *f, char __user *buf,
 			spin_unlock_irqrestore(&x5_lean.lock, fl);
 			break;
 		}
+
 		spin_unlock_irqrestore(&x5_lean.lock, fl);
 		if (f->f_flags & O_NONBLOCK) {
 			ret = -EAGAIN;
 			goto out;
 		}
-		/* The wait condition runs outside the lock: head, tail and owner
-		 * move in hard-irq/other-process context, and this only has to be
-		 * re-evaluated after each wake - the drain loop under
-		 * x5_lean.lock is the real check and also rejects a session that
-		 * was replaced while we slept. */
 		if (wait_event_interruptible(x5_lean.wq,
 					     data_race(READ_ONCE(x5_lean.head)) !=
 					       data_race(READ_ONCE(x5_lean.tail)) ||
@@ -1387,25 +1401,31 @@ static ssize_t x5_lean_fops_read(struct file *f, char __user *buf,
 	    x5_lean.generation != gen) {
 		/* The copy succeeded, but the session changed while it slept.
 		 * Do not commit into a new session; ATTACH resets the old queue. */
-		spin_unlock_irqrestore(&x5_lean.lock, fl);
 		ret = (ssize_t)n * sizeof(tmp[0]);
-		goto out;
-	}
-	if (x5_lean.tail != tail) {
-		spin_unlock_irqrestore(&x5_lean.lock, fl);
+	} else if (x5_lean.tail != tail) {
 		ret = -EIO;
-		goto out;
+	} else {
+		/* Commit consumption only after the user copy succeeded. */
+		x5_lean.tail += n;
+		if (x5_lean.outstanding >= n)
+			x5_lean.outstanding -= n;
+		else
+			x5_lean.outstanding = 0;
+		ret = (ssize_t)n * sizeof(tmp[0]);
 	}
-	/* Commit consumption only after the user copy succeeded. */
-	x5_lean.tail += n;
-	if (x5_lean.outstanding >= n)
-		x5_lean.outstanding -= n;
-	else
-		x5_lean.outstanding = 0;
+	/* Release the slot with the commit, then wake waiters after unlocking. */
+	WRITE_ONCE(x5_lean.read_in_progress, false);
+	have_slot = false;
 	spin_unlock_irqrestore(&x5_lean.lock, fl);
-	ret = (ssize_t)n * sizeof(tmp[0]);
+	wake_up_interruptible(&x5_lean.wq);
+	goto out;
 out:
-	mutex_unlock(&x5_lean.read_mutex);
+	if (have_slot) {
+		spin_lock_irqsave(&x5_lean.lock, fl);
+		WRITE_ONCE(x5_lean.read_in_progress, false);
+		spin_unlock_irqrestore(&x5_lean.lock, fl);
+		wake_up_interruptible(&x5_lean.wq);
+	}
 	return ret;
 }
 
@@ -1420,8 +1440,12 @@ static __poll_t x5_lean_fops_poll(struct file *f, poll_table *pt)
 	poll_wait(f, &x5_lean.wq, pt);
 	if (!data_race(READ_ONCE(x5_lean.attached)) || !x5_lean_owner(f))
 		return EPOLLERR;
+	/* Do not advertise completions another reader is copying: an
+	 * O_NONBLOCK read on this fd must wait for that reader's slot (or get
+	 * EAGAIN), and the slot release wakes this poll waiter. */
 	if (data_race(READ_ONCE(x5_lean.head)) !=
-	    data_race(READ_ONCE(x5_lean.tail)))
+	    data_race(READ_ONCE(x5_lean.tail)) &&
+	    !data_race(READ_ONCE(x5_lean.read_in_progress)))
 		r |= EPOLLIN | EPOLLRDNORM;
 	return r;
 }
@@ -1725,7 +1749,7 @@ static int __init bpu_hw_io_x5_init(void)
 				    &x5_events_fops);
 	}
 
-	mutex_init(&x5_lean.read_mutex);
+	WRITE_ONCE(x5_lean.read_in_progress, false);
 	init_waitqueue_head(&x5_lean.wq);
 	x5_lean.misc.fops = &x5_lean_fops;
 	pr_info("RDK X5 BPU hw-io (open) registering, version 0x%08x\n",

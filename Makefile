@@ -6,7 +6,7 @@
 
 RUN := ./scripts/container.sh
 
-.PHONY: all fetch module deb sparse ring-owner check check-board revert-board clean distclean
+.PHONY: all fetch module deb sparse ring-owner check formal-check check-board revert-board clean distclean
 
 all: module
 
@@ -29,6 +29,9 @@ ring-owner:
 
 check:
 	$(RUN) ./scripts/check.sh
+
+formal-check:
+	./formal/check.sh
 
 # Read-only: does an installed board still match this build?
 check-board:
